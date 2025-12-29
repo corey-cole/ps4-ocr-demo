@@ -8,7 +8,6 @@ from itertools import zip_longest
 warnings.simplefilter(action='ignore', category=FutureWarning)
 import torch
 
-
 from regional_observer_workbook.consts import (
     FormName,
     Revision,
@@ -26,8 +25,6 @@ from transformers import (
     VisionEncoderDecoderModel,
 )
 import cv2
-import numpy as np
-from PIL import Image
 
 
 LOGGER = logging.getLogger(__name__)
@@ -54,14 +51,14 @@ MAK,85
 """.strip()
 
 # TrOCR wants to return non-numeric values, but we can tinker
-# with it's internal processing to limit the returned values to
+# with its internal processing to limit the returned values to
 # numeric only
 class RestrictToDigitsLogitsProcessor(LogitsProcessor):
     def __init__(self, allowed_ids, tokenizer):
         self.allowed_ids = list(allowed_ids)
         self.tokenizer = tokenizer
 
-    def __call__(self, input_ids, scores):
+    def __call__(self, input_ids, scores): # type: ignore[incompatibleMethodOverride]
         # Create a mask of -inf
         mask = torch.full_like(scores, -float("inf"))
         # Set allowed tokens to their original scores
@@ -86,27 +83,31 @@ def get_numeric_logits_processor(processor) -> LogitsProcessorList:
     ])
 
 def load_model(model_name: str):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    LOGGER.info(f"Using device: {device}")
     processor = TrOCRProcessor.from_pretrained(model_name, local_files_only=True)
     model = VisionEncoderDecoderModel.from_pretrained(model_name, local_files_only=True)
+    model.to(device) # type: ignore[reportArgumentType]
     return processor, model
 
 
 # There's still some boilerplate between species and numeric inference,
 # but as this is a proof-of-concept, it's okay to not be so DRY.
 def species_inference(species_code_images) -> list[tuple[str, float]]:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     LOGGER.info("Loading FAO species code recognition model...")
     fao_processor, fao_model = load_model(SPECIES_CODE_MODEL)
     pixel_values = fao_processor(
         images=species_code_images, return_tensors="pt"
-    ).pixel_values
+    ).to(device).pixel_values
     LOGGER.info("Performing species code inference")
-    return_dict = fao_model.generate(
+    return_dict = fao_model.generate( # type: ignore[reportArgumentType]
         pixel_values,
         output_scores=True,
         return_dict_in_generate=True,
     )
 
-    ids = return_dict["sequences"]
+    ids = return_dict["sequences"] # type: ignore[reportArgumentType]
     scores = return_dict.get("sequences_scores", None)  # Safely get scores
 
     generated_texts = fao_processor.batch_decode(ids, skip_special_tokens=True)
@@ -126,14 +127,15 @@ def species_inference(species_code_images) -> list[tuple[str, float]]:
 
 
 def length_inference(length_images) -> list[tuple[int, float]]:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     LOGGER.info("Loading TrOCR small model")
     processor, model = load_model(NUMERIC_MODEL)
     logits_processor = get_numeric_logits_processor(processor)
-    pixel_values = processor(images=length_images, return_tensors="pt").pixel_values
+    pixel_values = processor(images=length_images, return_tensors="pt").to(device).pixel_values
     LOGGER.info("Performing length inference")
     # NOTE: Given the short sequences (2-3 digits), we could probably up the number of beams
     # Leaving that as a later exercise
-    return_dict = model.generate(
+    return_dict = model.generate( # type: ignore[reportArgumentType]
         pixel_values,
         output_scores=True,
         logits_processor=logits_processor,
@@ -141,7 +143,7 @@ def length_inference(length_images) -> list[tuple[int, float]]:
         num_beams=3,  # TrOCR doesn't use BEAM search by default
         return_dict_in_generate=True,
     )
-    ids = return_dict["sequences"]
+    ids = return_dict["sequences"] # type: ignore[reportArgumentType]
     scores = return_dict.get("sequences_scores", None)  # Safely get scores
 
     # NOTE: This implementation expects that the numbers being output are roughly the same
