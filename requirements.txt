@@ -1,0 +1,10 @@
+# PyTorch has been installed outside because uv can be a pain in the neck
+# uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+#torch==2.9.1+cpu
+#torchvision==0.24.1+cpu
+# This brings in numpy, opencv, and pillow as transitive dependencies
+regional-observer-workbook==0.2.0
+transformers[torch]==4.35.2
+accelerate==0.24.1
+sentencepiece==0.2.1
+protobuf==6.33.2
