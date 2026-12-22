@@ -242,3 +242,6 @@ pyrightconfig.json
 
 
 # End of https://www.toptal.com/developers/gitignore/api/visualstudiocode,python,macos,linux
+
+# Exported ONNX models (generated locally via export_models.py)
+models/
