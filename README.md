@@ -21,23 +21,23 @@ INFO:__main__:Performing length inference
 INFO:__main__:Completed OCR inference for 15 rows in 836 ms (total 1130 ms)
 ```
 
-The file `output.csv` records the results of the run above. All 14 populated species codes (99.6%–100% confidence) and all 14 numeric lengths (92.0%–99.9% confidence) are recognized accurately. The 15th row is intentionally blank, reflected by its very low species confidence (`0.0815`) and `0.0000` numeric confidence:
+The file `output.csv` records the results of the run above. All 14 populated species codes (99.6%–100% confidence) and all 14 numeric lengths (96.5%–99.9% confidence) are recognized accurately. The 15th row is intentionally blank, reflected by its very low species confidence (`0.0815`) and `0.0000` numeric confidence:
 
 ```
 SKJ,0.9998,43,0.9976
-SKJ,1.0000,43,0.9886
-SKJ,1.0000,44,0.9951
-SKJ,0.9998,38,0.9199
-YFT,0.9998,45,0.9725
+SKJ,1.0000,43,0.9861
+SKJ,1.0000,44,0.9950
+SKJ,0.9998,38,0.9683
+YFT,0.9998,45,0.9816
 YFT,1.0000,40,0.9982
-YFT,0.9998,53,0.9933
+YFT,0.9998,53,0.9649
 YFT,0.9999,47,0.9994
-SKJ,0.9957,40,0.9990
-SKJ,0.9998,41,0.9852
+SKJ,0.9957,40,0.9989
+SKJ,0.9998,41,0.9836
 BET,1.0000,102,0.9983
-BET,1.0000,98,0.9799
+BET,1.0000,98,0.9903
 FAW,0.9998,32,0.9972
-MAK,1.0000,85,0.9921
+MAK,1.0000,85,0.9915
 BET,0.0815,0,0.0000 # Blank row: 8.2% species confidence (visual-floor gated), 0.0% numeric confidence
 ```
 
@@ -96,4 +96,12 @@ species_code,species_confidence,length,length_confidence
 ```
 
 * **`species_confidence`:** Prior-adjusted closed-vocabulary posterior probability (`softmax(seq_scores + alpha * log_prior)`), scaled down proportionally when the unweighted per-character visual likelihood (`exp(char_sums / 3)`) falls below `visual_floor` so blank or smudged cells cannot receive inflated confidence from the prior.
-* **`length_confidence`:** Joint character probability across the recognized digits.
+* **`length_confidence`:** Joint character probability across the recognized digits. Before numeric OCR runs, `preprocess_numeric_cell` applies a non-destructive connected-component stroke filter (rejecting paper texture, specks, dashes, diagonal strike-through lines, and short border smudges) and strict 1–3 digit integer validation so empty or noisy cells return `0, 0.0000`.
+
+### Tests
+
+Run the unit and regression tests (including 20 anonymized empty/noisy length cell fixtures under `fixtures/empty_lengths/`):
+
+```bash
+.venv/bin/python -m unittest -v test_priors.py test_numeric_filter.py
+```

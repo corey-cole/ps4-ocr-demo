@@ -171,25 +171,85 @@ def _preprocess_species_cell(cell_rgb: np.ndarray) -> np.ndarray:
     return arr[3 : max(4, h - 3), 3 : max(4, w - 3)]
 
 
-def _preprocess_numeric_cell(cell_rgb: np.ndarray, pad: int = 4) -> tuple[np.ndarray, bool]:
-    """Trim box borders and tightly crop around handwritten ink strokes.
+def preprocess_numeric_cell(cell_rgb: np.ndarray, pad: int = 4) -> tuple[np.ndarray, bool]:
+    """Connected-component stroke filter + non-destructive tight crop for numeric cells.
 
-    PARSeq was pre-trained on tight text bounding boxes; removing wide empty side margins
-    eliminates trailing-zero hallucinations on 2-digit numbers.
-    Returns `(cropped_rgb, has_ink)`.
+    Uses a background-relative ink mask (`gray < min(210, bg - 45)`) to filter out
+    paper halftone texture, dust specks, horizontal dashes, full-height diagonal
+    strike-through lines, faint smudges, and short border-intrusion marks before OCR.
+    Crops non-destructively around surviving strokes (preserving broken pieces of real
+    digits like '8') while enforcing a minimum crop height of 65% of inner cell height
+    so small marks are never vertically zoomed into fake digits.
+
+    Returns `(cropped_rgb, has_valid_strokes)`.
     """
     h, w = cell_rgb.shape[:2]
-    trimmed = cell_rgb[4 : max(5, h - 3), 5 : max(6, w - 5)]
-    gray = cv2.cvtColor(trimmed, cv2.COLOR_RGB2GRAY)
-    bg = int(np.percentile(gray, 92))
-    ys, xs = np.where(gray < max(40, bg - 35))
-    if len(xs) < 10:
-        return trimmed, False
-    y0 = max(0, int(ys.min()) - pad)
-    y1 = min(trimmed.shape[0], int(ys.max()) + pad + 1)
-    x0 = max(0, int(xs.min()) - pad)
-    x1 = min(trimmed.shape[1], int(xs.max()) + pad + 1)
-    return trimmed[y0:y1, x0:x1], True
+    # Scale-adaptive border trim (~10% top, ~8% bottom, ~5% left/right)
+    ty = max(3, int(round(h * 0.10)))
+    by = max(3, int(round(h * 0.08)))
+    lx = max(4, int(round(w * 0.05)))
+    rx = max(4, int(round(w * 0.05)))
+    inner = cell_rgb[ty : max(ty + 4, h - by), lx : max(lx + 4, w - rx)]
+    ih, iw = inner.shape[:2]
+
+    gray = cv2.cvtColor(inner, cv2.COLOR_RGB2GRAY)
+    bg = float(np.percentile(gray, 90))
+    ink_thresh = min(210.0, bg - 45.0)
+    mask = (gray < ink_thresh).astype(np.uint8)
+    n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+
+    # Scale minimum stroke area with cell height^2 across scan DPIs
+    min_area = max(14, int(round((ih / 32.0) ** 2 * 16)))
+    kept_boxes: list[tuple[int, int, int, int, float]] = []
+
+    for k in range(1, n_lbl):
+        x, y, cw, ch, area = [int(v) for v in stats[k]]
+        h_ratio = ch / max(1, ih)
+        aspect = cw / max(1, ch)
+        fill_ratio = area / max(1, cw * ch)
+        touches_top = y <= 1
+        touches_bot = y + ch >= ih - 2
+        touches_edge = touches_top or touches_bot or x <= 1 or (x + cw >= iw - 2)
+
+        # 1. Tiny dust specks and paper halftone texture
+        if area < min_area or h_ratio < 0.28:
+            continue
+        # 2. Wide, flat horizontal dashes through unused cells
+        if aspect > 2.5 and h_ratio < 0.35:
+            continue
+        # 3. Thin diagonal/vertical strike-through lines spanning top-to-bottom
+        if touches_top and touches_bot and h_ratio >= 0.92 and fill_ratio < 0.30:
+            continue
+        # 4. Faint low-contrast smudges / bleed-through
+        peak_contrast = bg - float(gray[labels == k].min())
+        if peak_contrast < 90.0:
+            continue
+        # 5. Short border-intrusion blobs (e.g. ink bleeding from an adjacent cell)
+        if touches_edge and h_ratio < 0.35:
+            continue
+
+        kept_boxes.append((x, y, x + cw, y + ch, h_ratio))
+
+    if not kept_boxes:
+        return inner, False
+
+    # Require at least one digit-height stroke (>= 38% of inner cell height)
+    if max(b[4] for b in kept_boxes) < 0.38:
+        return inner, False
+
+    x0 = max(0, min(b[0] for b in kept_boxes) - pad)
+    x1 = min(iw, max(b[2] for b in kept_boxes) + pad)
+    y0 = max(0, min(b[1] for b in kept_boxes) - pad)
+    y1 = min(ih, max(b[3] for b in kept_boxes) + pad)
+
+    min_h = int(round(ih * 0.65))
+    if (y1 - y0) < min_h:
+        cy = (y0 + y1) // 2
+        y0 = max(0, cy - min_h // 2)
+        y1 = min(ih, y0 + min_h)
+        y0 = max(0, y1 - min_h)
+
+    return inner[y0:y1, x0:x1], True
 
 
 def species_inference(
@@ -245,24 +305,25 @@ def length_inference(length_images: list[np.ndarray]) -> list[tuple[int, float]]
     sess = _load_session(NUMERIC_MODEL_PATH)
 
     LOGGER.info("Performing length inference")
-    tensors = []
-    has_ink_flags = []
-    for cell in length_images:
-        cropped, has_ink = _preprocess_numeric_cell(cell, pad=4)
-        has_ink_flags.append(has_ink)
-        tensors.append(_to_parseq_tensor(cropped, img_size))
+    results: list[tuple[int, float]] = [(0, 0.0)] * len(length_images)
+    active_indices: list[int] = []
+    active_tensors: list[np.ndarray] = []
 
-    batch = np.stack(tensors, axis=0)  # [B, 3, 32, 128]
-    logits = sess.run(None, {"images": batch})[0]  # [B, max_len+1, V]
+    for i, cell in enumerate(length_images):
+        cropped, has_ink = preprocess_numeric_cell(cell, pad=4)
+        if has_ink:
+            active_indices.append(i)
+            active_tensors.append(_to_parseq_tensor(cropped, img_size))
+
+    if not active_tensors:
+        return results
+
+    batch = np.stack(active_tensors, axis=0)  # [B_active, 3, 32, 128]
+    logits = sess.run(None, {"images": batch})[0]  # [B_active, max_len+1, V]
     probs = _softmax(logits, axis=-1)
 
-    results: list[tuple[int, float]] = []
-    for i in range(len(length_images)):
-        if not has_ink_flags[i]:
-            results.append((0, 0.0))
-            continue
-
-        step_ids = np.argmax(probs[i], axis=-1)
+    for b_idx, orig_idx in enumerate(active_indices):
+        step_ids = np.argmax(probs[b_idx], axis=-1)
         chars: list[str] = []
         char_probs: list[float] = []
         for step, tok_id in enumerate(step_ids):
@@ -270,22 +331,21 @@ def length_inference(length_images: list[np.ndarray]) -> list[tuple[int, float]]
             if tid == eos_id:
                 break
             chars.append(itos[tid])
-            char_probs.append(float(probs[i, step, tid]))
+            char_probs.append(float(probs[b_idx, step, tid]))
 
         raw_text = "".join(chars)
-        cleaned = re.sub(r"\s+", "", raw_text.strip().strip("\"'`.,-!?;: "))
-        try:
-            length_value = int(float(cleaned))
+        cleaned = raw_text.strip().rstrip(". ")
+        if re.fullmatch(r"\d{1,3}", cleaned):
             # Joint probability across all recognized characters
             confidence = (
                 float(math.exp(sum(math.log(max(p, 1e-12)) for p in char_probs)))
                 if char_probs
                 else 0.0
             )
-            results.append((length_value, confidence))
-        except ValueError:
-            LOGGER.warning(f"Unable to convert recognized length '{raw_text}' to integer")
-            results.append((0, 0.0))
+            results[orig_idx] = (int(cleaned), confidence)
+        else:
+            LOGGER.info(f"Skipping non-numeric length prediction '{raw_text}'")
+            results[orig_idx] = (0, 0.0)
     return results
 
 
