@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import logging
@@ -23,10 +24,12 @@ from regional_observer_workbook.operations import (
 
 LOGGER = logging.getLogger(__name__)
 
-MODELS_DIR = Path(__file__).resolve().parent / "models"
+REPO_DIR = Path(__file__).resolve().parent
+MODELS_DIR = REPO_DIR / "models"
 SPECIES_MODEL_PATH = MODELS_DIR / "parseq_tiny_fao_vocab_int8.onnx"
 NUMERIC_MODEL_PATH = MODELS_DIR / "parseq_tiny_ar_int8.onnx"
 METADATA_PATH = MODELS_DIR / "metadata.json"
+DEFAULT_PRIORS_PATH = REPO_DIR / "fao_priors.json"
 
 # Last row is explicitly empty
 EXPECTED_RESULTS = """
@@ -74,6 +77,82 @@ def _softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
     return exps / np.sum(exps, axis=axis, keepdims=True)
 
 
+def load_species_priors(
+    fao_vocab: list[str],
+    priors_path: Path | None = DEFAULT_PRIORS_PATH,
+    alpha_override: float | None = None,
+    visual_floor_override: float | None = None,
+) -> tuple[np.ndarray, float, float]:
+    """Load smoothed log-prior probabilities aligned to `fao_vocab`.
+
+    Returns `(log_prior, alpha, visual_floor)`. Falls back cleanly to a uniform prior
+    (`alpha = 0.0`) if `priors_path` is None or does not exist.
+    """
+    n = len(fao_vocab)
+    uniform_log_prior = np.full(n, -math.log(max(1, n)), dtype=np.float64)
+
+    if priors_path is None or not priors_path.exists():
+        alpha = 0.0 if alpha_override is None else float(alpha_override)
+        visual_floor = 0.15 if visual_floor_override is None else float(visual_floor_override)
+        return uniform_log_prior, alpha, visual_floor
+
+    cfg = json.loads(priors_path.read_text(encoding="utf-8"))
+    default_weight = float(cfg.get("default_weight", 1.0))
+    if default_weight <= 0.0:
+        raise ValueError(f"default_weight must be > 0 for prior smoothing, got {default_weight}")
+
+    raw_weights: dict[str, float] = {
+        k.strip().upper(): float(v) for k, v in cfg.get("weights", {}).items()
+    }
+    weights = np.array(
+        [max(default_weight, raw_weights.get(code, default_weight)) for code in fao_vocab],
+        dtype=np.float64,
+    )
+    probs = weights / weights.sum()
+    log_prior = np.log(probs)
+
+    alpha = float(cfg.get("alpha", 0.35)) if alpha_override is None else float(alpha_override)
+    visual_floor = (
+        float(cfg.get("visual_floor", 0.15))
+        if visual_floor_override is None
+        else float(visual_floor_override)
+    )
+    return log_prior, alpha, visual_floor
+
+
+def score_species_logits(
+    seq_scores: np.ndarray,
+    char_sums: np.ndarray,
+    fao_vocab: list[str],
+    log_prior: np.ndarray | None = None,
+    alpha: float = 0.0,
+    visual_floor: float = 0.15,
+) -> tuple[str, float]:
+    """Decode best closed-vocabulary FAO code with damped log-prior and visual safeguard.
+
+    - Applies `adjusted = seq_scores + alpha * log_prior` for MAP selection and posterior.
+    - Guards against prior-inflated confidence on blank or unreadable cells using the
+      unweighted per-character geometric visual likelihood `exp(char_sums[best] / 3)`:
+      when `visual_geom < visual_floor`, confidence is scaled down proportionally.
+    """
+    adjusted = seq_scores.astype(np.float64)
+    if log_prior is not None and alpha > 0.0:
+        adjusted = adjusted + alpha * log_prior
+
+    posteriors = _softmax(adjusted, axis=-1)
+    best_idx = int(np.argmax(adjusted))
+    posterior = float(posteriors[best_idx])
+
+    if visual_floor > 0.0:
+        visual_geom = float(math.exp(float(char_sums[best_idx]) / 3.0))
+        gate = min(1.0, visual_geom / visual_floor)
+        confidence = posterior * gate
+    else:
+        confidence = posterior
+
+    return fao_vocab[best_idx], confidence
+
+
 def _to_parseq_tensor(rgb_img: np.ndarray, img_size: tuple[int, int] = (32, 128)) -> np.ndarray:
     """Resize RGB uint8 image to PARSeq (32x128) using PIL bicubic and normalize to [-1, 1]."""
     h, w = img_size
@@ -113,13 +192,27 @@ def _preprocess_numeric_cell(cell_rgb: np.ndarray, pad: int = 4) -> tuple[np.nda
     return trimmed[y0:y1, x0:x1], True
 
 
-def species_inference(species_code_images: list[np.ndarray]) -> list[tuple[str, float]]:
+def species_inference(
+    species_code_images: list[np.ndarray],
+    priors_path: Path | None = DEFAULT_PRIORS_PATH,
+    prior_alpha: float | None = None,
+    visual_floor: float | None = None,
+) -> list[tuple[str, float]]:
     """Run closed-vocabulary FAO species code recognition with PARSeq-tiny INT8 ONNX."""
     meta = _load_metadata()
     fao_vocab: list[str] = meta["fao_vocab"]
     img_size = tuple(meta["img_size"])
+    log_prior, alpha, v_floor = load_species_priors(
+        fao_vocab,
+        priors_path=priors_path,
+        alpha_override=prior_alpha,
+        visual_floor_override=visual_floor,
+    )
 
-    LOGGER.info("Loading PARSeq-tiny INT8 FAO species code model (ONNXRuntime CPU)...")
+    LOGGER.info(
+        "Loading PARSeq-tiny INT8 FAO species code model (ONNXRuntime CPU; "
+        f"prior_alpha={alpha:.2f}, visual_floor={v_floor:.2f})..."
+    )
     sess = _load_session(SPECIES_MODEL_PATH)
 
     LOGGER.info("Performing species code inference")
@@ -127,10 +220,17 @@ def species_inference(species_code_images: list[np.ndarray]) -> list[tuple[str, 
     for cell in species_code_images:
         cleaned = _preprocess_species_cell(cell)
         x = _to_parseq_tensor(cleaned, img_size)[None, ...]  # [1, 3, 32, 128]
-        seq_scores, _char_sums = sess.run(None, {"image": x})
-        posteriors = _softmax(seq_scores, axis=-1)
-        best_idx = int(np.argmax(seq_scores))
-        results.append((fao_vocab[best_idx], float(posteriors[best_idx])))
+        seq_scores, char_sums = sess.run(None, {"image": x})
+        results.append(
+            score_species_logits(
+                seq_scores,
+                char_sums,
+                fao_vocab,
+                log_prior=log_prior,
+                alpha=alpha,
+                visual_floor=v_floor,
+            )
+        )
     return results
 
 
@@ -189,7 +289,36 @@ def length_inference(length_images: list[np.ndarray]) -> list[tuple[int, float]]
     return results
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run PS-4 form OCR demo (PARSeq-tiny INT8 ONNX).")
+    parser.add_argument(
+        "--priors",
+        type=Path,
+        default=DEFAULT_PRIORS_PATH,
+        help="Path to JSON species frequency weights (default: fao_priors.json).",
+    )
+    parser.add_argument(
+        "--prior-alpha",
+        type=float,
+        default=None,
+        help="Override log-prior damping weight alpha (0.0 disables priors).",
+    )
+    parser.add_argument(
+        "--visual-floor",
+        type=float,
+        default=None,
+        help="Override visual geometric-mean confidence floor for blank/smudge gating.",
+    )
+    parser.add_argument(
+        "--no-priors",
+        action="store_true",
+        help="Disable smoothed species priors (use uniform closed-vocabulary scoring).",
+    )
+    return parser.parse_args()
+
+
 def main() -> None:
+    args = parse_args()
     t_start = time.perf_counter()
     original = load(revision=Revision.v2018, form_name=FormName.PS4)
     bbox_grid = load_bounding_boxes(
@@ -216,8 +345,16 @@ def main() -> None:
 
     LOGGER.info(f"Loaded {len(species_code_images)} rows from the first column")
 
+    priors_path = None if args.no_priors else args.priors
+    prior_alpha = 0.0 if args.no_priors else args.prior_alpha
+
     t_inf = time.perf_counter()
-    species_results = species_inference(species_code_images)
+    species_results = species_inference(
+        species_code_images,
+        priors_path=priors_path,
+        prior_alpha=prior_alpha,
+        visual_floor=args.visual_floor,
+    )
     length_results = length_inference(length_images)
     LOGGER.info(
         f"Completed OCR inference for {max_row} rows in {(time.perf_counter() - t_inf)*1000:.0f} ms "

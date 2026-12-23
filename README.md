@@ -21,24 +21,24 @@ INFO:__main__:Performing length inference
 INFO:__main__:Completed OCR inference for 15 rows in 836 ms (total 1130 ms)
 ```
 
-The file `output.csv` records the results of the run above. All 14 populated species codes (96.4%–100% confidence) and all 14 numeric lengths (92.0%–99.9% confidence) are recognized accurately. The 15th row is intentionally blank, reflected by its very low species confidence (`0.0762`) and `0.0000` numeric confidence:
+The file `output.csv` records the results of the run above. All 14 populated species codes (99.6%–100% confidence) and all 14 numeric lengths (92.0%–99.9% confidence) are recognized accurately. The 15th row is intentionally blank, reflected by its very low species confidence (`0.0815`) and `0.0000` numeric confidence:
 
 ```
-SKJ,0.9980,43,0.9976
-SKJ,0.9998,43,0.9886
-SKJ,0.9999,44,0.9951
-SKJ,0.9982,38,0.9199
-YFT,0.9993,45,0.9725
+SKJ,0.9998,43,0.9976
+SKJ,1.0000,43,0.9886
+SKJ,1.0000,44,0.9951
+SKJ,0.9998,38,0.9199
+YFT,0.9998,45,0.9725
 YFT,1.0000,40,0.9982
-YFT,0.9995,53,0.9933
-YFT,0.9998,47,0.9994
-SKJ,0.9635,40,0.9990
-SKJ,0.9982,41,0.9852
-BET,0.9999,102,0.9983
+YFT,0.9998,53,0.9933
+YFT,0.9999,47,0.9994
+SKJ,0.9957,40,0.9990
+SKJ,0.9998,41,0.9852
+BET,1.0000,102,0.9983
 BET,1.0000,98,0.9799
 FAW,0.9998,32,0.9972
 MAK,1.0000,85,0.9921
-MAM,0.0762,0,0.0000 # Blank row: 7.6% species confidence, 0.0% numeric confidence
+BET,0.0815,0,0.0000 # Blank row: 8.2% species confidence (visual-floor gated), 0.0% numeric confidence
 ```
 
 ## Running the demo
@@ -80,6 +80,13 @@ The script reads `clc_test_scan.png` and writes `output.csv`:
 .venv/bin/python main.py
 ```
 
+By default, species code decoding applies smoothed frequency priors from `fao_priors.json` (weighted toward common purse-seine target species `SKJ`, `YFT`, and `BET`, with a `default_weight` floor so clearly written uncommon species still win) and guards blank/smudged cells with a visual-likelihood floor (`visual_floor`). Replace the weights in `fao_priors.json` with your actual historical corpus counts when available, or tune/disable priors at runtime:
+
+```bash
+.venv/bin/python main.py --prior-alpha 0.25
+.venv/bin/python main.py --no-priors
+```
+
 The example scan is assumed to be a 2018 revision of the PS-4 form captured by a document scanner. Form images captured by a camera have been tested and do not register correctly with the alignment algorithm.
 
 The output CSV uses the schema below:
@@ -88,5 +95,5 @@ The output CSV uses the schema below:
 species_code,species_confidence,length,length_confidence
 ```
 
-* **`species_confidence`:** Exact closed-vocabulary posterior probability (`softmax` over the log-likelihoods of all valid FAO species codes in `fao_vocab.txt`).
+* **`species_confidence`:** Prior-adjusted closed-vocabulary posterior probability (`softmax(seq_scores + alpha * log_prior)`), scaled down proportionally when the unweighted per-character visual likelihood (`exp(char_sums / 3)`) falls below `visual_floor` so blank or smudged cells cannot receive inflated confidence from the prior.
 * **`length_confidence`:** Joint character probability across the recognized digits.

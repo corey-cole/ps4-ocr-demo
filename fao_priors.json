@@ -1,0 +1,11 @@
+{
+  "description": "Relative species frequency weights (historical counts or proportions) for smoothed log-prior decoding. Unlisted codes in fao_vocab.txt receive default_weight so rare bycatch species remain reachable. Replace weights with empirical corpus counts when available.",
+  "alpha": 0.35,
+  "default_weight": 1.0,
+  "visual_floor": 0.15,
+  "weights": {
+    "SKJ": 500.0,
+    "YFT": 300.0,
+    "BET": 150.0
+  }
+}
