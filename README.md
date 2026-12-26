@@ -1,5 +1,8 @@
 # Regional Observer PS-4 OCR Demo
 
+> **Live Browser Demo (100% client-side, zero uploads):** [https://ps4-ocr-demo.corey-cole.workers.dev](https://ps4-ocr-demo.corey-cole.workers.dev)
+> Try it directly in Chrome with the built-in sample scan or your own PS-4 scan / phone photo—all OpenCV WASM registration and `PARSeq-tiny` ONNX inference run locally in your browser.
+
 This repository contains a proof-of-concept demonstrating local, offline CPU handwriting recognition of observer workbooks.
 It integrates the following technologies:
 
@@ -78,7 +81,13 @@ The script reads `clc_test_scan.png` and writes `output.csv`:
 
 ```bash
 .venv/bin/python main.py
+.venv/bin/python main.py --align brisk
+.venv/bin/python main.py --align brisk --input path/to/scan.png --output out.csv
 ```
+
+Alignment supports two selectable modes using precomputed PS-4 Rev. 2018 template keypoints & descriptors cached at `models/ps4_2018_template_features.json` (auto-generated on first run, or built explicitly via `.venv/bin/python alignment.py`):
+* `--align orb` *(default)*: full-scale (`1.0×`) ORB with 1,500 keypoints (`BFMatcher` top 20% + RANSAC)
+* `--align brisk`: half-scale (`0.5×`) BRISK with top 2,000 keypoints (`BFMatcher` mutual cross-check + RANSAC, ~2.3× faster alignment in native OpenCV)
 
 By default, species code decoding applies smoothed frequency priors from `fao_priors.json` (weighted toward common purse-seine target species `SKJ`, `YFT`, and `BET`, with a `default_weight` floor so clearly written uncommon species still win) and guards blank/smudged cells with a visual-likelihood floor (`visual_floor`). Replace the weights in `fao_priors.json` with your actual historical corpus counts when available, or tune/disable priors at runtime:
 
@@ -87,7 +96,25 @@ By default, species code decoding applies smoothed frequency priors from `fao_pr
 .venv/bin/python main.py --no-priors
 ```
 
-The example scan is assumed to be a 2018 revision of the PS-4 form captured by a document scanner. Form images captured by a camera have been tested and do not register correctly with the alignment algorithm.
+The example scan (`clc_test_scan.png`) is a 2018 revision PS-4 document scanner image. For **phone-captured photos** (e.g., Moto G Power XT2617V), use `--mode camera` (or `--mode auto`) with `--align brisk`:
+
+```bash
+# Phone photo pipeline (page-quad rectification + shadow flattening + BRISK + grid snapping)
+.venv/bin/python main.py --mode camera --align brisk --input photo.jpg --output out.csv --debug-dir /tmp/ps4-debug
+
+# Optional: one-time chessboard lens calibration for a specific phone camera
+.venv/bin/python camera_calibration.py \
+    --images "cal_photos/*.jpg" --cols 9 --rows 6 \
+    --camera-model "Moto G Power (XT2617V)" \
+    --out models/moto_g_power_xt2617v.cal.json
+
+# Run with optional lens undistortion
+.venv/bin/python main.py --mode camera --align brisk \
+    --camera-cal models/moto_g_power_xt2617v.cal.json \
+    --input photo.jpg --output out.csv
+```
+
+`--debug-dir` saves numbered intermediate PNGs (`01_detected_quad.png` through `05_snapped_grid_overlay.png`) to inspect each registration stage visually.
 
 The output CSV uses the schema below:
 
@@ -100,21 +127,23 @@ species_code,species_confidence,length,length_confidence
 
 ### Tests
 
-Run the unit and regression tests (including 20 anonymized empty/noisy length cell fixtures under `fixtures/empty_lengths/`):
+Run the unit and regression tests (including alignment/precomputed-feature parity and 20 anonymized empty/noisy length cell fixtures under `fixtures/empty_lengths/`):
 
 ```bash
-.venv/bin/python -m unittest -v test_priors.py test_numeric_filter.py
+.venv/bin/python -m unittest -v test_priors.py test_numeric_filter.py test_alignment.py
 ```
 
 ---
 
 ## Browser-Only WASM Demo (`web/`)
 
-A 100% client-side, offline-capable browser port of this pipeline lives under `web/`. All page alignment (`opencv.js` WASM) and `PARSeq-tiny` INT8 ONNX inference (`onnxruntime-web` WASM SIMD) run locally inside a Web Worker—scans never leave the browser.
+A live deployment is hosted on Cloudflare at **[https://ps4-ocr-demo.corey-cole.workers.dev](https://ps4-ocr-demo.corey-cole.workers.dev)** (with the automated self-test harness at [/verify.html](https://ps4-ocr-demo.corey-cole.workers.dev/verify.html)).
+
+All page alignment (`opencv.js` WASM) and `PARSeq-tiny` INT8 ONNX inference (`onnxruntime-web` WASM SIMD) run locally inside a Web Worker—scans and phone photos never leave the browser.
 
 ### 1. Build static browser assets (one-time, gitignored)
 
-After running `export_models.py` and setting up `.venv`, extract the PS-4 Rev. 2018 reference template, bounding boxes, and pinned WASM runtimes into `web/assets/`:
+After running `export_models.py` and setting up `.venv`, extract the PS-4 Rev. 2018 reference template, bounding boxes, precomputed ORB + BRISK template features, and pinned WASM runtimes into `web/assets/`:
 
 ```bash
 .venv/bin/python export_web_assets.py
@@ -125,7 +154,7 @@ After running `export_models.py` and setting up `.venv`, extract the PS-4 Rev. 2
 ### 2. Run locally
 
 ```bash
-# Multi-threaded WASM SIMD (sends COOP/COEP headers matching Cloudflare Pages)
+# Multi-threaded WASM SIMD (sends COOP/COEP headers matching Cloudflare)
 .venv/bin/python serve_web.py
 # Open http://127.0.0.1:8080/
 
@@ -134,11 +163,12 @@ After running `export_models.py` and setting up `.venv`, extract the PS-4 Rev. 2
 ```
 
 Features included:
-* Drag-and-drop PS-4 scan upload or one-click **Load Sample PS-4** (`clc_test_scan.png`)
-* Selectable alignment algorithm using build-time precomputed template keypoints & descriptors (`ps4_2018_template_features.json`): **ORB** (full-scale, 1,500 kps) or **BRISK** (half-scale `0.5×`, top 2,000 kps)
-* Selectable scope: first 15 rows, Column 1 (20 rows), or full page (all 120 rows / 6 column pairs)
+* Drag-and-drop PS-4 flatbed scan or **phone photo** upload, or one-click **Load Sample PS-4** (`clc_test_scan.png`)
+* **Capture Mode** selector (`Auto`, `Phone Photo`, `Scanner`): camera mode runs multi-cue document quad rectification, shadow flattening, 4×4 spatially-bucketed 2-pass BRISK refinement, and local PS-4 table grid-line snapping
+* Selectable alignment algorithm using build-time precomputed template keypoints & descriptors (`ps4_2018_template_features.json`): **BRISK** (half-scale `0.5×`, top 2,000 kps) or **ORB** (full-scale, 1,500 kps)
+* Selectable scope: first 15 rows, Column 1 (20 rows), or full page (all 120 rows / 6 column pairs), with OpenCV blank-cell pre-filtering on both species and lengths
 * Live FAO species prior tuning (`alpha`, `visual_floor`) without re-running ONNX
-* Human-in-the-loop triage table with inline cell-crop thumbnails, top-3 species quick-pick chips, FAO vocab autocomplete, clickable aligned-form bounding-box overlay, and CSV export (`output.csv` CLI format or audited reviewed CSV)
+* Human-in-the-loop triage table with inline cell-crop thumbnails, top-3 species quick-pick chips, FAO vocab autocomplete, clickable aligned-form bounding-box overlay, and row-numbered CSV export (`output.csv` or audited reviewed CSV)
 * Service Worker (`web/sw.js`) for full offline operation after first load
 
 ### 3. Hosting on Cloudflare (Workers Static Assets)

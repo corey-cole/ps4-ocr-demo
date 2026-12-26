@@ -54,6 +54,7 @@ function setBusy(busy) {
   $('btn-sample').disabled = busy || !ready;
   $('btn-reprocess').disabled = busy || !ready || !state.currentBlob;
   $('btn-run-fixtures').disabled = busy || !ready;
+  $('select-mode').disabled = busy || !ready;
   $('select-align').disabled = busy || !ready;
   $('select-rows').disabled = busy || !ready;
 }
@@ -184,7 +185,13 @@ function renderSummaryAndCsv() {
       state.alignment.algorithm === 'brisk'
         ? `BRISK ${state.alignment.scale}×`
         : 'ORB 1×';
-    $('align-quality').textContent = `${algoTag} · inliers ${(state.alignment.inlierRatio * 100).toFixed(0)}% · scale ${state.alignment.scaleRatio.toFixed(2)}`;
+    const modeTag =
+      state.alignment.mode === 'camera'
+        ? state.alignment.gridSnap?.gridSnapped
+          ? 'Camera · Grid Snap'
+          : 'Camera'
+        : 'Scanner';
+    $('align-quality').textContent = `${algoTag} (${modeTag}) · inliers ${(state.alignment.inlierRatio * 100).toFixed(0)}% · scale ${state.alignment.scaleRatio.toFixed(2)}`;
   }
 
   const applyEdits = $('chk-apply-edits').checked;
@@ -456,6 +463,7 @@ function refreshRowViews() {
 
 function getScanOptions() {
   return {
+    captureMode: $('select-mode').value,
     alignAlgorithm: $('select-align').value,
     maxRows: Number($('select-rows').value),
     usePriors: $('chk-priors').checked,
@@ -558,6 +566,10 @@ function wireEvents() {
   });
 
   $('btn-reprocess').addEventListener('click', () => {
+    if (state.currentBlob) runScan(state.currentBlob, state.currentFileName);
+  });
+
+  $('select-mode').addEventListener('change', () => {
     if (state.currentBlob) runScan(state.currentBlob, state.currentFileName);
   });
 

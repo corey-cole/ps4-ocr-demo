@@ -96,34 +96,72 @@
           const scanResp = await fetch('./assets/clc_test_scan.png');
           const scanBlob = await scanResp.blob();
 
-          // 1. Precomputed ORB (full-scale 1500 kps): cold + warm
+          // 1. Precomputed ORB (scanner mode, full-scale 1500 kps): cold + warm
           const orbCold = await worker.processScan(scanBlob, {
+            captureMode: 'scanner',
             alignAlgorithm: 'orb',
             maxRows: 15,
             usePriors: true,
           });
           const orbWarm = await worker.processScan(scanBlob, {
+            captureMode: 'scanner',
             alignAlgorithm: 'orb',
             maxRows: 15,
             usePriors: true,
           });
           const orbEval = evaluateScan(orbWarm);
 
-          // 2. Precomputed half-scale BRISK (2000 kps): cold + warm
+          // 2. Precomputed half-scale BRISK (scanner mode, 2000 kps): cold + warm
           const briskCold = await worker.processScan(scanBlob, {
+            captureMode: 'scanner',
             alignAlgorithm: 'brisk',
             maxRows: 15,
             usePriors: true,
           });
           const briskWarm = await worker.processScan(scanBlob, {
+            captureMode: 'scanner',
             alignAlgorithm: 'brisk',
             maxRows: 15,
             usePriors: true,
           });
           const briskEval = evaluateScan(briskWarm);
 
-          // 3. Full-page 120-row blank species/length false-positive guard (rows 15..120)
+          // 3. Camera mode + quad detection + shadow flattening + grid snap on a synthetic
+          //    3:4 phone photo of clc_test_scan.png placed on a dark desk with a diagonal shadow
+          const scanBmp = await createImageBitmap(scanBlob);
+          const photoCanvas = document.createElement('canvas');
+          photoCanvas.width = 1800;
+          photoCanvas.height = 2400;
+          const pctx = photoCanvas.getContext('2d');
+          pctx.fillStyle = '#423b34';
+          pctx.fillRect(0, 0, 1800, 2400);
+          pctx.save();
+          pctx.translate(900, 1200);
+          pctx.rotate(0.08); // ~4.6 deg tilt
+          pctx.drawImage(scanBmp, -640, -860, 1280, 1720);
+          pctx.restore();
+          scanBmp.close();
+          // Add directional shadow across left half
+          const grad = pctx.createLinearGradient(0, 0, 1800, 600);
+          grad.addColorStop(0, 'rgba(0,0,0,0.45)');
+          grad.addColorStop(1, 'rgba(0,0,0,0.0)');
+          pctx.fillStyle = grad;
+          pctx.fillRect(0, 0, 1800, 2400);
+          const phoneBlob = await new Promise((resolve) =>
+            photoCanvas.toBlob(resolve, 'image/jpeg', 0.88)
+          );
+
+          const camRes = await worker.processScan(phoneBlob, {
+            captureMode: 'auto',
+            alignAlgorithm: 'brisk',
+            maxRows: 15,
+            usePriors: true,
+          });
+          const camEval = evaluateScan(camRes);
+
+          // 4. Full-page 120-row blank species/length false-positive guard (rows 15..120)
           const fullPage = await worker.processScan(scanBlob, {
+            captureMode: 'auto',
             alignAlgorithm: 'brisk',
             maxRows: 120,
             usePriors: true,
@@ -132,7 +170,7 @@
           const blankSpeciesFps = blankRows.filter((r) => r.species.code !== '' || r.species.hasInk).length;
           const blankLengthFps = blankRows.filter((r) => r.length.value !== 0 || r.length.hasInk).length;
 
-          // 4. 20 anonymized empty-length fixtures check
+          // 5. 20 anonymized empty-length fixtures check
           const fixturesRes = await worker.runEmptyFixturesTest();
 
           const precomputedOk =
@@ -143,6 +181,10 @@
             precomputedOk &&
             orbEval.passed &&
             briskEval.passed &&
+            camEval.passed &&
+            camRes.alignment?.mode === 'camera' &&
+            Boolean(camRes.alignment?.quadDetected) &&
+            Boolean(camRes.alignment?.gridSnap?.gridSnapped) &&
             blankSpeciesFps === 0 &&
             blankLengthFps === 0 &&
             fixturesRes.preRejected >= 17 &&
@@ -169,6 +211,11 @@
               timingsCold: briskCold.timings,
               timingsWarm: briskWarm.timings,
               alignment: briskWarm.alignment,
+            },
+            cameraMode: {
+              parity: camEval,
+              timings: camRes.timings,
+              alignment: camRes.alignment,
             },
             fullPage120Brisk: {
               rowsProcessed: fullPage.rows.length,

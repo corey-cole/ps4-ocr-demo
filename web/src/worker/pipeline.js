@@ -11,9 +11,10 @@
  */
 
 import {
-  alignScanToTemplate,
+  alignDocumentToTemplate,
   decodePrecomputedTemplateFeatures,
   prepareTemplateFeatures,
+  snapSampleGrid,
 } from './align.js';
 import {
   extractGrayCellAsRgb,
@@ -228,8 +229,9 @@ export class Ps4OcrPipeline {
    * PS-4 has 20 rows × 6 pairs = 120 sample rows, ordered column-major (pair 0 rows 0..19,
    * then pair 1 rows 0..19, ..., matching PS-4 pre-printed row numbers 1..120).
    */
-  _buildRowDescriptors(maxRows) {
-    const { rows: rowsPerPair, pairCount, grid } = this.bboxes;
+  _buildRowDescriptors(maxRows, gridOverride = null) {
+    const { rows: rowsPerPair, pairCount } = this.bboxes;
+    const grid = gridOverride || this.bboxes.grid;
     const totalAvailable = rowsPerPair * pairCount;
     const limit = Math.max(1, Math.min(totalAvailable, maxRows || totalAvailable));
     const list = [];
@@ -281,9 +283,11 @@ export class Ps4OcrPipeline {
     }
     const decodeMs = performance.now() - tDecode;
 
-    const alignAlgorithm = options.alignAlgorithm || this.config?.defaultAlignAlgorithm || 'orb';
+    const captureMode = options.captureMode || this.config?.defaultCaptureMode || 'auto';
+    const alignAlgorithm = options.alignAlgorithm || this.config?.defaultAlignAlgorithm || 'brisk';
     const templateEntry =
       this.templateFeatures?.algorithms?.[alignAlgorithm] ||
+      this.templateFeatures?.algorithms?.brisk ||
       this.templateFeatures?.algorithms?.orb;
     if (!templateEntry) {
       throw new Error(`Template features unavailable for alignment algorithm "${alignAlgorithm}"`);
@@ -296,16 +300,38 @@ export class Ps4OcrPipeline {
     onProgress({
       stage: 'align',
       pct: 15,
-      message: `Aligning scan to PS-4 Rev. 2018 (${alignLabel} + RANSAC)...`,
+      message: `Aligning ${captureMode === 'camera' ? 'phone photo' : 'image'} (${alignLabel})...`,
     });
     const tAlign = performance.now();
-    const aligned = alignScanToTemplate(this.cv, rgba, width, height, templateEntry, {
+    const aligned = alignDocumentToTemplate(this.cv, rgba, width, height, templateEntry, {
+      mode: captureMode,
       keepPercent: 0.2,
-      loweRatio: 0.75,
     });
     const alignMs = performance.now() - tAlign;
 
-    const descriptors = this._buildRowDescriptors(maxRows);
+    // Locally snap PS-4 table grid lines for camera captures (or when explicitly requested)
+    const shouldSnapGrid =
+      options.snapGrid !== undefined ? Boolean(options.snapGrid) : aligned.diagnostics.mode === 'camera';
+    let activeGrid = this.bboxes.grid;
+    let gridSnapMs = 0;
+    let gridSnapDiagnostics = null;
+    if (shouldSnapGrid) {
+      onProgress({ stage: 'snap_grid', pct: 22, message: 'Snapping PS-4 table grid lines...' });
+      const tSnap = performance.now();
+      const snapped = snapSampleGrid(
+        this.cv,
+        aligned.alignedGray,
+        aligned.width,
+        aligned.height,
+        this.bboxes.grid,
+        12
+      );
+      activeGrid = snapped.grid;
+      gridSnapDiagnostics = snapped.diagnostics;
+      gridSnapMs = performance.now() - tSnap;
+    }
+
+    const descriptors = this._buildRowDescriptors(maxRows, activeGrid);
     const [imgH, imgW] = this.metadata.img_size; // [32, 128]
     const faoVocab = this.metadata.fao_vocab;
     const { logPrior, alpha, visualFloor: vFloor } = buildSpeciesPriors(
@@ -481,11 +507,15 @@ export class Ps4OcrPipeline {
       alignedWidth: aligned.width,
       alignedHeight: aligned.height,
       alignedGray: aligned.alignedGray, // transferable ArrayBuffer back to main thread
-      alignment: aligned.diagnostics,
+      alignment: {
+        ...aligned.diagnostics,
+        gridSnap: gridSnapDiagnostics,
+      },
       priorsUsed: { usePriors, alpha, visualFloor: vFloor },
       timings: {
         decodeMs: Math.round(decodeMs),
         alignMs: Math.round(alignMs),
+        gridSnapMs: Math.round(gridSnapMs),
         speciesMs: Math.round(speciesMs),
         lengthPreFilterMs: Math.round(lengthPreFilterMs),
         lengthOnnxMs: Math.round(lengthOnnxMs),

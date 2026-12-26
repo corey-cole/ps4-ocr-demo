@@ -30,7 +30,7 @@
           <label id="dropzone" class="dropzone" for="file-input" tabindex="0">
             <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
             <div class="dropzone-text">
-              <strong>Drop a PS-4 scan here</strong> or <span class="link-like">browse PNG / JPEG</span>
+              <strong>Drop a PS-4 scan or phone photo here</strong> or <span class="link-like">browse PNG / JPEG</span>
               <span id="selected-file-label" class="muted">No file selected</span>
             </div>
           </label>
@@ -47,10 +47,29 @@
 
         <div class="options-grid">
           <div class="option-group">
+            <label for="select-mode">
+              <span class="label-with-tip">
+                Capture Mode
+                <button
+                  type="button"
+                  class="info-tip"
+                  aria-label="Help for Capture Mode"
+                  data-tip="Auto uses fast flatbed registration on scans and automatically engages phone-photo registration (page quad rectification, shadow flattening, 2-pass spatial BRISK, and table grid snapping) on camera photos."
+                >?</button>
+              </span>
+            </label>
+            <select id="select-mode">
+              <option value="auto" selected>Auto (Scan / Phone)</option>
+              <option value="camera">Phone Photo (Camera)</option>
+              <option value="scanner">Scanner (Flatbed)</option>
+            </select>
+          </div>
+
+          <div class="option-group">
             <label for="select-align">Alignment</label>
             <select id="select-align">
-              <option value="orb" selected>ORB — Full-scale (1500 kps)</option>
-              <option value="brisk">BRISK — Half-scale (2000 kps)</option>
+              <option value="brisk" selected>BRISK — Half-scale (2000 kps)</option>
+              <option value="orb">ORB — Full-scale (1500 kps)</option>
             </select>
           </div>
 

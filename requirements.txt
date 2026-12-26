@@ -1,4 +1,6 @@
 # Runtime dependencies (CPU-only, no PyTorch or Transformers required)
 # regional-observer-workbook brings in numpy, opencv, and pillow as transitive dependencies
 regional-observer-workbook==0.2.0
+# Pin OpenCV 4.x so cv2.BRISK_create remains available (removed from core features2d in OpenCV 5.x)
+opencv-python-headless>=4.12.0.88,<5
 onnxruntime>=1.20.0

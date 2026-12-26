@@ -15,12 +15,22 @@ import numpy as np
 import onnxruntime as ort
 from PIL import Image
 from regional_observer_workbook.consts import FormName, Revision
-from regional_observer_workbook.form_original import load, load_bounding_boxes
+from regional_observer_workbook.form_original import load_bounding_boxes
 from regional_observer_workbook.operations import (
-    align_to_original,
     get_cell,
     image_as_grayscale,
 )
+
+from alignment import (
+    DEFAULT_TEMPLATE_FEATURES_PATH,
+    SUPPORTED_ALGORITHMS,
+    SUPPORTED_MODES,
+    align_document,
+    build_template_features,
+    load_or_build_template_features,
+    snap_sample_grid,
+)
+from camera_calibration import load_calibration
 
 LOGGER = logging.getLogger(__name__)
 
@@ -162,13 +172,20 @@ def _to_parseq_tensor(rgb_img: np.ndarray, img_size: tuple[int, int] = (32, 128)
     return np.transpose(arr, (2, 0, 1))  # [C, H, W]
 
 
-def _preprocess_species_cell(cell_rgb: np.ndarray) -> np.ndarray:
-    """Mask the pre-printed top-left row number and trim outer cell borders."""
+def _preprocess_species_cell(cell_rgb: np.ndarray) -> tuple[np.ndarray, bool]:
+    """Mask the pre-printed top-left row number, check for ink via CC filter, and trim borders.
+
+    Returns `(trimmed_rgb, has_valid_strokes)` so blank/noisy species cells (including
+    phone-camera sensor grain on empty paper) are rejected pre-OCR rather than forcing a
+    closed-vocabulary hallucination.
+    """
     arr = cell_rgb.copy()
     h, w = arr.shape[:2]
     bg = int(np.percentile(arr, 92))
     arr[: int(h * 0.44), : int(w * 0.23)] = bg
-    return arr[3 : max(4, h - 3), 3 : max(4, w - 3)]
+    _, has_ink = preprocess_numeric_cell(arr)
+    trimmed = arr[3 : max(4, h - 3), 3 : max(4, w - 3)]
+    return trimmed, has_ink
 
 
 def preprocess_numeric_cell(cell_rgb: np.ndarray, pad: int = 4) -> tuple[np.ndarray, bool]:
@@ -278,7 +295,10 @@ def species_inference(
     LOGGER.info("Performing species code inference")
     results: list[tuple[str, float]] = []
     for cell in species_code_images:
-        cleaned = _preprocess_species_cell(cell)
+        cleaned, has_ink = _preprocess_species_cell(cell)
+        if not has_ink:
+            results.append(("", 0.0))
+            continue
         x = _to_parseq_tensor(cleaned, img_size)[None, ...]  # [1, 3, 32, 128]
         seq_scores, char_sums = sess.run(None, {"image": x})
         results.append(
@@ -352,6 +372,70 @@ def length_inference(length_images: list[np.ndarray]) -> list[tuple[int, float]]
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run PS-4 form OCR demo (PARSeq-tiny INT8 ONNX).")
     parser.add_argument(
+        "--input",
+        type=Path,
+        default=REPO_DIR / "clc_test_scan.png",
+        help="Path to input PS-4 scan image (default: clc_test_scan.png).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=REPO_DIR / "output.csv",
+        help="Path to output CSV file (default: output.csv).",
+    )
+    parser.add_argument(
+        "--align",
+        choices=SUPPORTED_ALGORITHMS,
+        default="orb",
+        help="Form alignment algorithm: full-scale 'orb' (1500 kps) or half-scale 'brisk' (2000 kps).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=SUPPORTED_MODES,
+        default="scanner",
+        help="Registration mode: 'scanner' (flatbed), 'camera' (phone photo quad+shadow+BRISK), or 'auto'.",
+    )
+    parser.add_argument(
+        "--camera-cal",
+        type=Path,
+        default=None,
+        help="Optional camera calibration JSON (from camera_calibration.py) for lens undistortion.",
+    )
+    parser.add_argument(
+        "--snap-grid",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Locally snap PS-4 table grid lines after alignment (defaults ON for camera mode, OFF for scanner).",
+    )
+    parser.add_argument(
+        "--max-rows",
+        type=int,
+        default=15,
+        help="Number of PS-4 sample rows to process (1..120, default: 15).",
+    )
+    parser.add_argument(
+        "--debug-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to save intermediate alignment/grid debug PNGs.",
+    )
+    parser.add_argument(
+        "--template-features",
+        type=Path,
+        default=DEFAULT_TEMPLATE_FEATURES_PATH,
+        help="Path to precomputed PS-4 template features JSON (auto-generated if missing).",
+    )
+    parser.add_argument(
+        "--no-precomputed-features",
+        action="store_true",
+        help="Compute template features on the fly instead of loading/writing the precomputed cache.",
+    )
+    parser.add_argument(
+        "--rebuild-features",
+        action="store_true",
+        help="Force regeneration of the precomputed PS-4 template features JSON before aligning.",
+    )
+    parser.add_argument(
         "--priors",
         type=Path,
         default=DEFAULT_PRIORS_PATH,
@@ -380,30 +464,61 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     t_start = time.perf_counter()
-    original = load(revision=Revision.v2018, form_name=FormName.PS4)
     bbox_grid = load_bounding_boxes(
         revision=Revision.v2018, form_name=FormName.PS4, bbox_name="sample-data"
     )
-    scan_image = image_as_grayscale(cv2.imread("clc_test_scan.png"))
+    scan_image = image_as_grayscale(cv2.imread(str(args.input)))
     if scan_image is None:
-        raise ValueError("Unable to load sample image")
+        raise ValueError(f"Unable to load scan image: {args.input}")
 
-    scan_image = align_to_original(
+    if args.no_precomputed_features:
+        bundle = build_template_features(algorithms=(args.align,))
+    else:
+        bundle = load_or_build_template_features(
+            cache_path=args.template_features,
+            rebuild=args.rebuild_features,
+            save_cache=True,
+        )
+
+    calibration = load_calibration(args.camera_cal) if args.camera_cal else None
+    t_align = time.perf_counter()
+    align_result = align_document(
         scan_image,
-        original,
-        max_features=1500,
+        bundle.algorithms[args.align],
+        mode=args.mode,
+        calibration=calibration,
         keep_percent=0.2,
+        debug_dir=args.debug_dir,
     )
-    scan_image = cv2.cvtColor(scan_image, cv2.COLOR_GRAY2RGB)
+    align_ms = (time.perf_counter() - t_align) * 1000.0
+
+    use_snap = (
+        args.snap_grid
+        if args.snap_grid is not None
+        else (align_result.diagnostics.get("mode") == "camera")
+    )
+    if use_snap:
+        bbox_grid, _ = snap_sample_grid(
+            align_result.aligned_gray, bbox_grid, debug_dir=args.debug_dir
+        )
+
+    aligned_rgb = cv2.cvtColor(align_result.aligned_gray, cv2.COLOR_GRAY2RGB)
 
     species_code_images: list[np.ndarray] = []
     length_images: list[np.ndarray] = []
-    max_row = 15
-    for i in range(max_row):
-        species_code_images.append(get_cell(i, 0, scan_image, bbox_grid))
-        length_images.append(get_cell(i, 1, scan_image, bbox_grid))
+    rows_per_pair = int(bbox_grid.shape[0])
+    total_available = rows_per_pair * (int(bbox_grid.shape[1]) // 2)
+    max_row = max(1, min(total_available, int(args.max_rows)))
+    for idx in range(max_row):
+        pair_idx = idx // rows_per_pair
+        grid_row = idx % rows_per_pair
+        species_code_images.append(get_cell(grid_row, pair_idx * 2, aligned_rgb, bbox_grid))
+        length_images.append(get_cell(grid_row, pair_idx * 2 + 1, aligned_rgb, bbox_grid))
 
-    LOGGER.info(f"Loaded {len(species_code_images)} rows from the first column")
+    LOGGER.info(
+        f"Loaded {len(species_code_images)} rows "
+        f"(mode={align_result.diagnostics.get('mode')}, aligned in {align_ms:.0f} ms)"
+    )
 
     priors_path = None if args.no_priors else args.priors
     prior_alpha = 0.0 if args.no_priors else args.prior_alpha
@@ -418,10 +533,10 @@ def main() -> None:
     length_results = length_inference(length_images)
     LOGGER.info(
         f"Completed OCR inference for {max_row} rows in {(time.perf_counter() - t_inf)*1000:.0f} ms "
-        f"(total {(time.perf_counter() - t_start)*1000:.0f} ms)"
+        f"(align {align_ms:.0f} ms, total {(time.perf_counter() - t_start)*1000:.0f} ms)"
     )
 
-    with open("output.csv", "w", newline="") as csvfile:
+    with open(args.output, "w", newline="") as csvfile:
         resultswriter = csv.writer(csvfile)
         for (species_code, species_conf), (length, length_conf) in zip_longest(
             species_results, length_results, fillvalue=(None, 0.0)
