@@ -105,3 +105,46 @@ Run the unit and regression tests (including 20 anonymized empty/noisy length ce
 ```bash
 .venv/bin/python -m unittest -v test_priors.py test_numeric_filter.py
 ```
+
+---
+
+## Browser-Only WASM Demo (`web/`)
+
+A 100% client-side, offline-capable browser port of this pipeline lives under `web/`. All page alignment (`opencv.js` WASM) and `PARSeq-tiny` INT8 ONNX inference (`onnxruntime-web` WASM SIMD) run locally inside a Web Worker—scans never leave the browser.
+
+### 1. Build static browser assets (one-time, gitignored)
+
+After running `export_models.py` and setting up `.venv`, extract the PS-4 Rev. 2018 reference template, bounding boxes, and pinned WASM runtimes into `web/assets/`:
+
+```bash
+.venv/bin/python export_web_assets.py
+# For a leaner production deploy without regression fixtures:
+.venv/bin/python export_web_assets.py --no-fixtures
+```
+
+### 2. Run locally
+
+```bash
+# Multi-threaded WASM SIMD (sends COOP/COEP headers matching Cloudflare Pages)
+.venv/bin/python serve_web.py
+# Open http://127.0.0.1:8080/
+
+# Optional: test single-threaded WASM fallback without COOP/COEP headers
+.venv/bin/python serve_web.py --no-coop
+```
+
+Features included:
+* Drag-and-drop PS-4 scan upload or one-click **Load Sample PS-4** (`clc_test_scan.png`)
+* Selectable alignment algorithm using build-time precomputed template keypoints & descriptors (`ps4_2018_template_features.json`): **ORB** (full-scale, 1,500 kps) or **BRISK** (half-scale `0.5×`, top 2,000 kps)
+* Selectable scope: first 15 rows, Column 1 (20 rows), or full page (all 120 rows / 6 column pairs)
+* Live FAO species prior tuning (`alpha`, `visual_floor`) without re-running ONNX
+* Human-in-the-loop triage table with inline cell-crop thumbnails, top-3 species quick-pick chips, FAO vocab autocomplete, clickable aligned-form bounding-box overlay, and CSV export (`output.csv` CLI format or audited reviewed CSV)
+* Service Worker (`web/sw.js`) for full offline operation after first load
+
+### 3. Hosting on Cloudflare (Workers Static Assets)
+
+`web/` is a zero-build static site ready for Cloudflare via the `cf` CLI:
+* `web/_headers` automatically sets `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` so Chrome enables `SharedArrayBuffer` (4-thread WASM SIMD, ~2.9× faster than 1-thread fallback).
+* All generated assets under `web/assets/` are < 13 MB per file (well under Cloudflare's 25 MiB per-asset limit) and stay gitignored:
+  * **Direct deploy:** build assets locally (`export_models.py` + `export_web_assets.py`) and run `cf deploy web` from the repository root.
+  * **Optional R2 split:** to host the `.onnx` files in an R2 bucket with CORS + `Cross-Origin-Resource-Policy: cross-origin`, update `APP_CONFIG.modelBaseUrl` in `web/src/config.js`.
