@@ -3,7 +3,14 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0e243d" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <title>PS-4 Handwriting OCR — Local Browser Demo</title>
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+    <link rel="apple-touch-icon" href="./icons/icon-192.png" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
@@ -13,6 +20,9 @@
         <span class="subtitle">SPC/FFA Purse Seine Form PS-4 (Rev. 2018) · PARSeq-tiny INT8</span>
       </div>
       <div class="topbar-badges">
+        <button id="btn-install-pwa" type="button" class="pill pill-install hidden" title="Install PS-4 OCR as an offline app on your device">
+          + Install App
+        </button>
         <span class="pill pill-privacy" title="All image alignment and ONNX inference execute locally in your browser Web Worker. Scans never leave your device.">
           100% Local · Zero Uploads
         </span>
@@ -36,10 +46,14 @@
           </label>
 
           <div class="quick-actions">
-            <button id="btn-sample" class="btn btn-primary" disabled>
+            <input id="camera-input" type="file" accept="image/*" capture="environment" hidden />
+            <button id="btn-camera" class="btn btn-primary" disabled title="Open rear camera directly to capture a PS-4 form photo">
+              Take Photo
+            </button>
+            <button id="btn-sample" class="btn btn-secondary" disabled>
               Load Sample PS-4
             </button>
-            <button id="btn-reprocess" class="btn btn-secondary" disabled>
+            <button id="btn-reprocess" class="btn btn-ghost" disabled>
               Re-run OCR
             </button>
           </div>

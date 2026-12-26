@@ -12,6 +12,10 @@
 const SHELL_FILES = [
   './',
   './index.html',
+  './manifest.webmanifest',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
+  './icons/icon-maskable-512.png',
   './styles.css',
   './src/config.js',
   './src/app.js',

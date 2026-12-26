@@ -111,6 +111,17 @@ body {
   color: #dbe7f4;
 }
 
+.pill-install {
+  background: #1c85d0;
+  color: #fff;
+  border: 1px solid #38bdf8;
+  cursor: pointer;
+}
+
+.pill-install:hover {
+  background: #166db0;
+}
+
 /* Layout */
 .container {
   max-width: 1480px;

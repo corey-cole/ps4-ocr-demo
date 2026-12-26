@@ -51,6 +51,7 @@ function setProgress(pct, message) {
 function setBusy(busy) {
   state.busy = busy;
   const ready = Boolean(state.runtimeInfo?.initialized);
+  $('btn-camera').disabled = busy || !ready;
   $('btn-sample').disabled = busy || !ready;
   $('btn-reprocess').disabled = busy || !ready || !state.currentBlob;
   $('btn-run-fixtures').disabled = busy || !ready;
@@ -532,13 +533,57 @@ async function rescorePriorsLive() {
   }
 }
 
+function wirePwaInstall() {
+  const btn = $('btn-install-pwa');
+  if (!btn) return;
+  let deferredPrompt = null;
+
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredPrompt = e;
+    btn.classList.remove('hidden');
+  });
+
+  btn.addEventListener('click', async () => {
+    if (!deferredPrompt) return;
+    deferredPrompt.prompt();
+    try {
+      await deferredPrompt.userChoice;
+    } finally {
+      deferredPrompt = null;
+      btn.classList.add('hidden');
+    }
+  });
+
+  window.addEventListener('appinstalled', () => {
+    deferredPrompt = null;
+    btn.classList.add('hidden');
+  });
+}
+
 function wireEvents() {
+  wirePwaInstall();
+
   const fileInput = $('file-input');
+  const cameraInput = $('camera-input');
   const dropzone = $('dropzone');
 
   fileInput.addEventListener('change', () => {
     const file = fileInput.files?.[0];
     if (file) runScan(file, file.name);
+    fileInput.value = '';
+  });
+
+  $('btn-camera').addEventListener('click', () => {
+    if (!state.busy && state.runtimeInfo?.initialized) {
+      cameraInput.click();
+    }
+  });
+
+  cameraInput.addEventListener('change', () => {
+    const file = cameraInput.files?.[0];
+    if (file) runScan(file, file.name || 'camera_photo.jpg');
+    cameraInput.value = '';
   });
 
   dropzone.addEventListener('dragover', (e) => {

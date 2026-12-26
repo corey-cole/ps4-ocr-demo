@@ -1,7 +1,7 @@
 # Regional Observer PS-4 OCR Demo
 
-> **Live Browser Demo (100% client-side, zero uploads):** [https://ps4-ocr-demo.corey-cole.workers.dev](https://ps4-ocr-demo.corey-cole.workers.dev)
-> Try it directly in Chrome with the built-in sample scan or your own PS-4 scan / phone photo—all OpenCV WASM registration and `PARSeq-tiny` ONNX inference run locally in your browser.
+> **Live Browser Demo / Offline PWA (100% client-side, zero uploads):** [https://ps4-ocr-demo.corey-cole.workers.dev](https://ps4-ocr-demo.corey-cole.workers.dev)
+> Try it directly in Chrome (or install it to your phone/desktop home screen as an offline Progressive Web App) with the built-in sample scan or your own PS-4 scan / phone photo—all OpenCV WASM registration and `PARSeq-tiny` ONNX inference run locally on your device.
 
 This repository contains a proof-of-concept demonstrating local, offline CPU handwriting recognition of observer workbooks.
 It integrates the following technologies:
@@ -163,13 +163,13 @@ After running `export_models.py` and setting up `.venv`, extract the PS-4 Rev. 2
 ```
 
 Features included:
-* Drag-and-drop PS-4 flatbed scan or **phone photo** upload, or one-click **Load Sample PS-4** (`clc_test_scan.png`)
+* **Installable Offline PWA (`web/manifest.webmanifest` + `web/sw.js`):** tap **`+ Install App`** (or Chrome menu → *Install app*) on Android/desktop to launch standalone and process scans or phone photos completely offline (including Airplane Mode) after first load
+* **Take Photo** 1-tap rear-camera capture on mobile, drag-and-drop PS-4 flatbed scan or phone photo upload, and one-click **Load Sample PS-4** (`clc_test_scan.png`)
 * **Capture Mode** selector (`Auto`, `Phone Photo`, `Scanner`): camera mode runs multi-cue document quad rectification, shadow flattening, 4×4 spatially-bucketed 2-pass BRISK refinement, and local PS-4 table grid-line snapping
 * Selectable alignment algorithm using build-time precomputed template keypoints & descriptors (`ps4_2018_template_features.json`): **BRISK** (half-scale `0.5×`, top 2,000 kps) or **ORB** (full-scale, 1,500 kps)
 * Selectable scope: first 15 rows, Column 1 (20 rows), or full page (all 120 rows / 6 column pairs), with OpenCV blank-cell pre-filtering on both species and lengths
 * Live FAO species prior tuning (`alpha`, `visual_floor`) without re-running ONNX
 * Human-in-the-loop triage table with inline cell-crop thumbnails, top-3 species quick-pick chips, FAO vocab autocomplete, clickable aligned-form bounding-box overlay, and row-numbered CSV export (`output.csv` or audited reviewed CSV)
-* Service Worker (`web/sw.js`) for full offline operation after first load
 
 ### 3. Hosting on Cloudflare (Workers Static Assets)
 
