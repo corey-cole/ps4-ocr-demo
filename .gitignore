@@ -245,3 +245,10 @@ pyrightconfig.json
 
 # Exported ONNX models (generated locally via export_models.py)
 models/
+.venv-export/
+
+# Generated/downloaded browser static assets (rebuilt via export_web_assets.py)
+web/assets/
+
+# Cloudflare CLI build output
+.cloudflare/

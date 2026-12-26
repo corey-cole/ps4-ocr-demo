@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PS-4 Handwriting OCR — Local Browser Demo</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-brand">
+        <h1>PS-4 Handwriting OCR</h1>
+        <span class="subtitle">SPC/FFA Purse Seine Form PS-4 (Rev. 2018) · PARSeq-tiny INT8</span>
+      </div>
+      <div class="topbar-badges">
+        <span class="pill pill-privacy" title="All image alignment and ONNX inference execute locally in your browser Web Worker. Scans never leave your device.">
+          100% Local · Zero Uploads
+        </span>
+        <span id="badge-wasm" class="pill pill-neutral">WASM: Loading…</span>
+        <span id="badge-offline" class="pill pill-neutral" title="Service Worker caches WASM & ONNX models for offline execution.">
+          Offline Cache: Checking…
+        </span>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- Input & Options Card -->
+      <section class="card controls-card">
+        <div class="input-row">
+          <label id="dropzone" class="dropzone" for="file-input" tabindex="0">
+            <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+            <div class="dropzone-text">
+              <strong>Drop a PS-4 scan here</strong> or <span class="link-like">browse PNG / JPEG</span>
+              <span id="selected-file-label" class="muted">No file selected</span>
+            </div>
+          </label>
+
+          <div class="quick-actions">
+            <button id="btn-sample" class="btn btn-primary" disabled>
+              Load Sample PS-4
+            </button>
+            <button id="btn-reprocess" class="btn btn-secondary" disabled>
+              Re-run OCR
+            </button>
+          </div>
+        </div>
+
+        <div class="options-grid">
+          <div class="option-group">
+            <label for="select-align">Alignment</label>
+            <select id="select-align">
+              <option value="orb" selected>ORB — Full-scale (1500 kps)</option>
+              <option value="brisk">BRISK — Half-scale (2000 kps)</option>
+            </select>
+          </div>
+
+          <div class="option-group">
+            <label for="select-rows">Row Scope</label>
+            <select id="select-rows">
+              <option value="15" selected>First 15 rows (sample)</option>
+              <option value="20">Column 1 (20 rows)</option>
+              <option value="120">Full page (120 rows / 6 cols)</option>
+            </select>
+          </div>
+
+          <div class="option-group option-checkbox">
+            <label>
+              <input id="chk-priors" type="checkbox" checked />
+              Smoothed FAO Priors
+            </label>
+            <span class="hint">Live re-score (no ONNX rerun)</span>
+          </div>
+
+          <div class="option-group">
+            <label for="input-alpha">
+              <span class="label-with-tip">
+                Prior α
+                <button
+                  type="button"
+                  class="info-tip"
+                  aria-label="Help for Prior alpha"
+                  data-tip="Weights historical species frequencies (SKJ, YFT, BET) to break ambiguous visual ties. 0.00 disables priors (visual model only); higher values lean more on prior frequency while keeping rare species reachable."
+                >?</button>
+              </span>
+              <span id="val-alpha" class="mono">0.35</span>
+            </label>
+            <input id="input-alpha" type="range" min="0" max="1" step="0.05" value="0.35" />
+          </div>
+
+          <div class="option-group">
+            <label for="input-vfloor">
+              <span class="label-with-tip">
+                Visual Floor
+                <button
+                  type="button"
+                  class="info-tip"
+                  aria-label="Help for Visual Floor"
+                  data-tip="Confidence safeguard against prior-inflated scores on faint or smudged species cells. If the model's unweighted per-character visual likelihood falls below this floor, confidence is scaled down proportionally."
+                >?</button>
+              </span>
+              <span id="val-vfloor" class="mono">0.15</span>
+            </label>
+            <input id="input-vfloor" type="range" min="0" max="0.5" step="0.01" value="0.15" />
+          </div>
+
+          <div class="option-group">
+            <label for="input-threshold">
+              <span class="label-with-tip">
+                Review Threshold
+                <button
+                  type="button"
+                  class="info-tip"
+                  aria-label="Help for Review Threshold"
+                  data-tip="Minimum confidence required for a populated row to pass automatically. Populated cells below this cutoff are flagged Needs Review in the table and highlighted amber on the aligned PS-4 form."
+                >?</button>
+              </span>
+              <span id="val-threshold" class="mono">0.85</span>
+            </label>
+            <input id="input-threshold" type="range" min="0.50" max="0.99" step="0.01" value="0.85" />
+          </div>
+        </div>
+
+        <div id="progress-wrap" class="progress-wrap">
+          <div class="progress-meta">
+            <span id="progress-label">Initializing OpenCV.js &amp; ONNXRuntime Web…</span>
+            <span id="progress-pct" class="mono">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="progress-bar" class="progress-bar" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div id="error-banner" class="alert alert-error hidden" role="alert"></div>
+      </section>
+
+      <!-- KPI Summary Strip -->
+      <section id="summary-strip" class="summary-strip hidden">
+        <div class="kpi">
+          <span class="kpi-label">Populated / Scanned</span>
+          <span id="kpi-populated" class="kpi-value">—</span>
+        </div>
+        <div class="kpi kpi-ok">
+          <span class="kpi-label">High Confidence</span>
+          <span id="kpi-ok" class="kpi-value">—</span>
+        </div>
+        <div class="kpi kpi-warn">
+          <span class="kpi-label">Needs Review</span>
+          <span id="kpi-review" class="kpi-value">—</span>
+        </div>
+        <div class="kpi kpi-info">
+          <span class="kpi-label">Edited / Confirmed</span>
+          <span id="kpi-edited" class="kpi-value">—</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Align + OCR Time</span>
+          <span id="kpi-timing" class="kpi-value mono">—</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Est. Full Page (120 rows)</span>
+          <span id="kpi-fullpage" class="kpi-value mono">—</span>
+        </div>
+      </section>
+
+      <!-- Main Split Workspace -->
+      <section id="workspace" class="workspace hidden">
+        <!-- Left: Triage & Results Table -->
+        <div class="card table-card">
+          <div class="card-header">
+            <div class="filter-tabs" role="tablist">
+              <button class="tab active" data-filter="all">All (<span id="count-all">0</span>)</button>
+              <button class="tab" data-filter="populated">Populated (<span id="count-populated">0</span>)</button>
+              <button class="tab" data-filter="review">Needs Review (<span id="count-review">0</span>)</button>
+              <button class="tab" data-filter="edited">Edited (<span id="count-edited">0</span>)</button>
+            </div>
+            <div class="table-actions">
+              <button id="btn-next-review" class="btn btn-sm btn-secondary" title="Jump to next row needing review">
+                Next Review ↓
+              </button>
+              <button id="btn-reset-edits" class="btn btn-sm btn-ghost" title="Discard all manual edits">
+                Reset Edits
+              </button>
+            </div>
+          </div>
+
+          <div class="table-scroll">
+            <table class="ocr-table">
+              <thead>
+                <tr>
+                  <th class="col-row">#</th>
+                  <th class="col-crop">Species Crop</th>
+                  <th class="col-species">Species (FAO)</th>
+                  <th class="col-conf">Conf</th>
+                  <th class="col-crop">Length Crop</th>
+                  <th class="col-length">Length (cm)</th>
+                  <th class="col-conf">Conf</th>
+                  <th class="col-status">Triage</th>
+                </tr>
+              </thead>
+              <tbody id="results-tbody"></tbody>
+            </table>
+          </div>
+          <datalist id="fao-vocab-list"></datalist>
+        </div>
+
+        <!-- Right: Aligned Form Preview & CSV Export -->
+        <aside class="side-panel">
+          <div class="card preview-card">
+            <div class="card-header">
+              <h2>Aligned PS-4 Scan</h2>
+              <span id="align-quality" class="muted mono"></span>
+            </div>
+            <div class="preview-canvas-wrap">
+              <canvas id="aligned-canvas" title="Click any highlighted cell to jump to that row"></canvas>
+            </div>
+            <div class="legend">
+              <span><i class="swatch swatch-ok"></i> High conf</span>
+              <span><i class="swatch swatch-review"></i> Needs review</span>
+              <span><i class="swatch swatch-edited"></i> Edited / Confirmed</span>
+              <span><i class="swatch swatch-blank"></i> Blank</span>
+            </div>
+          </div>
+
+          <div class="card export-card">
+            <div class="card-header">
+              <h2>CSV Output</h2>
+              <label class="inline-toggle">
+                <input id="chk-apply-edits" type="checkbox" checked />
+                Include edits
+              </label>
+            </div>
+            <textarea id="csv-preview" class="csv-preview mono" readonly rows="10"></textarea>
+            <div class="export-buttons">
+              <button id="btn-download-cli" class="btn btn-primary btn-sm">Download output.csv</button>
+              <button id="btn-download-reviewed" class="btn btn-secondary btn-sm">Reviewed CSV (w/ audit)</button>
+              <button id="btn-copy-csv" class="btn btn-ghost btn-sm">Copy</button>
+            </div>
+          </div>
+        </aside>
+      </section>
+
+      <!-- Diagnostics & Regression Self-Test -->
+      <details class="card diagnostics-card">
+        <summary>Diagnostics, WASM Timing Breakdown &amp; Empty-Cell Self-Test</summary>
+        <div class="diagnostics-body">
+          <div class="diag-grid">
+            <div>
+              <h3>Runtime &amp; Alignment</h3>
+              <pre id="diag-json" class="diag-pre mono">Run a scan to inspect timing and alignment metrics.</pre>
+            </div>
+            <div>
+              <h3>Empty-Length Regression Guard (20 Fixtures)</h3>
+              <p class="muted">
+                Verifies the ported JS <code>preprocessNumericCell</code> + INT8 ONNX model against all 20
+                anonymized empty/noisy crops in <code>fixtures/empty_lengths/</code>.
+              </p>
+              <button id="btn-run-fixtures" class="btn btn-secondary btn-sm" disabled>
+                Run 20 Empty-Cell Fixtures
+              </button>
+              <pre id="fixtures-output" class="diag-pre mono">Not run yet.</pre>
+            </div>
+          </div>
+        </div>
+      </details>
+    </main>
+
+    <script type="module" src="./src/app.js"></script>
+  </body>
+</html>

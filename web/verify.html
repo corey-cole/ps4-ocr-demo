@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>PS-4 Browser OCR Verification Harness</title>
+    <style>
+      body { font-family: monospace; margin: 20px; background: #0f172a; color: #e2e8f0; }
+      pre { white-space: pre-wrap; }
+      .pass { color: #4ade80; }
+      .fail { color: #f87171; }
+    </style>
+  </head>
+  <body>
+    <h1>PS-4 Browser OCR Verification</h1>
+    <pre id="out">Running...</pre>
+    <script type="module">
+      import { APP_CONFIG } from './src/config.js';
+      import { formatCliCsv } from './src/csv.js';
+      import { createRowState } from './src/state.js';
+      import { OcrWorkerClient } from './src/worker-client.js';
+
+      const EXPECTED_ROWS = [
+        ['SKJ', 43],
+        ['SKJ', 43],
+        ['SKJ', 44],
+        ['SKJ', 38],
+        ['YFT', 45],
+        ['YFT', 40],
+        ['YFT', 53],
+        ['YFT', 47],
+        ['SKJ', 40],
+        ['SKJ', 41],
+        ['BET', 102],
+        ['BET', 98],
+        ['FAW', 32],
+        ['MAK', 85],
+        [null, 0],
+      ];
+
+      function evaluateScan(scanRes) {
+        let speciesCorrect = 0;
+        let lengthCorrect = 0;
+        const rowDiffs = [];
+        for (let i = 0; i < 14; i++) {
+          const [expSp, expLen] = EXPECTED_ROWS[i];
+          const gotSp = scanRes.rows[i].species.code;
+          const gotLen = scanRes.rows[i].length.value;
+          if (gotSp === expSp) speciesCorrect++;
+          else rowDiffs.push(`Row ${i + 1} species: expected ${expSp}, got ${gotSp}`);
+          if (gotLen === expLen) lengthCorrect++;
+          else rowDiffs.push(`Row ${i + 1} length: expected ${expLen}, got ${gotLen}`);
+        }
+        const row15 = scanRes.rows[14];
+        const row15BlankOk =
+          row15.species.code === '' &&
+          row15.species.confidence === 0 &&
+          row15.species.hasInk === false &&
+          row15.length.value === 0 &&
+          row15.length.confidence === 0 &&
+          !row15.length.hasInk;
+
+        return {
+          passed: speciesCorrect === 14 && lengthCorrect === 14 && row15BlankOk,
+          speciesCorrect: `${speciesCorrect}/14`,
+          lengthCorrect: `${lengthCorrect}/14`,
+          row15BlankOk,
+          row15Species: {
+            code: row15.species.code,
+            confidence: Number(row15.species.confidence.toFixed(4)),
+            hasInk: row15.species.hasInk,
+            reason: row15.species.preFilteredReason,
+          },
+          row15Length: {
+            value: row15.length.value,
+            confidence: row15.length.confidence,
+            hasInk: row15.length.hasInk,
+            reason: row15.length.preFilteredReason,
+          },
+          rowDiffs,
+          cliCsv: formatCliCsv(scanRes.rows.map(createRowState), { applyEdits: false }),
+        };
+      }
+
+      async function main() {
+        const out = document.getElementById('out');
+        const params = new URLSearchParams(window.location.search);
+        const forceThreads = params.get('threads') ? Number(params.get('threads')) : null;
+        const worker = new OcrWorkerClient('./src/worker/ocr-worker.js');
+        const config = forceThreads ? { ...APP_CONFIG, forceThreads } : APP_CONFIG;
+
+        try {
+          const info = await worker.init(config, (p) => {
+            out.textContent = `INIT ${p.pct}%: ${p.message}`;
+          });
+
+          const scanResp = await fetch('./assets/clc_test_scan.png');
+          const scanBlob = await scanResp.blob();
+
+          // 1. Precomputed ORB (full-scale 1500 kps): cold + warm
+          const orbCold = await worker.processScan(scanBlob, {
+            alignAlgorithm: 'orb',
+            maxRows: 15,
+            usePriors: true,
+          });
+          const orbWarm = await worker.processScan(scanBlob, {
+            alignAlgorithm: 'orb',
+            maxRows: 15,
+            usePriors: true,
+          });
+          const orbEval = evaluateScan(orbWarm);
+
+          // 2. Precomputed half-scale BRISK (2000 kps): cold + warm
+          const briskCold = await worker.processScan(scanBlob, {
+            alignAlgorithm: 'brisk',
+            maxRows: 15,
+            usePriors: true,
+          });
+          const briskWarm = await worker.processScan(scanBlob, {
+            alignAlgorithm: 'brisk',
+            maxRows: 15,
+            usePriors: true,
+          });
+          const briskEval = evaluateScan(briskWarm);
+
+          // 3. Full-page 120-row blank species/length false-positive guard (rows 15..120)
+          const fullPage = await worker.processScan(scanBlob, {
+            alignAlgorithm: 'brisk',
+            maxRows: 120,
+            usePriors: true,
+          });
+          const blankRows = fullPage.rows.slice(14);
+          const blankSpeciesFps = blankRows.filter((r) => r.species.code !== '' || r.species.hasInk).length;
+          const blankLengthFps = blankRows.filter((r) => r.length.value !== 0 || r.length.hasInk).length;
+
+          // 4. 20 anonymized empty-length fixtures check
+          const fixturesRes = await worker.runEmptyFixturesTest();
+
+          const precomputedOk =
+            Boolean(info.templateFeatures?.algorithms?.orb?.precomputed) &&
+            Boolean(info.templateFeatures?.algorithms?.brisk?.precomputed);
+
+          const allPassed =
+            precomputedOk &&
+            orbEval.passed &&
+            briskEval.passed &&
+            blankSpeciesFps === 0 &&
+            blankLengthFps === 0 &&
+            fixturesRes.preRejected >= 17 &&
+            fixturesRes.highConfFalsePositives === 0 &&
+            fixturesRes.anyFalsePositives <= 1;
+
+          const report = {
+            allPassed,
+            precomputedOk,
+            runtime: {
+              crossOriginIsolated: info.crossOriginIsolated,
+              numThreads: info.numThreads,
+              templateFeatures: info.templateFeatures,
+              initTimings: info.initTimings,
+            },
+            orb: {
+              parity: orbEval,
+              timingsCold: orbCold.timings,
+              timingsWarm: orbWarm.timings,
+              alignment: orbWarm.alignment,
+            },
+            brisk: {
+              parity: briskEval,
+              timingsCold: briskCold.timings,
+              timingsWarm: briskWarm.timings,
+              alignment: briskWarm.alignment,
+            },
+            fullPage120Brisk: {
+              rowsProcessed: fullPage.rows.length,
+              blankRowsChecked: blankRows.length,
+              blankSpeciesFps,
+              blankLengthFps,
+              timings: fullPage.timings,
+            },
+            emptyFixtures: {
+              total: fixturesRes.total,
+              preRejected: fixturesRes.preRejected,
+              passedToOnnx: fixturesRes.passedToOnnx,
+              highConfFalsePositives: fixturesRes.highConfFalsePositives,
+              anyFalsePositives: fixturesRes.anyFalsePositives,
+            },
+          };
+
+          window.__VERIFY_REPORT__ = report;
+          out.className = allPassed ? 'pass' : 'fail';
+          out.textContent = JSON.stringify(report, null, 2);
+          document.title = allPassed ? 'VERIFY_PASS' : 'VERIFY_FAIL';
+        } catch (err) {
+          window.__VERIFY_REPORT__ = { allPassed: false, error: err.message, stack: err.stack };
+          out.className = 'fail';
+          out.textContent = `ERROR: ${err.message}\n${err.stack || ''}`;
+          document.title = 'VERIFY_ERROR';
+        } finally {
+          worker.terminate();
+        }
+      }
+
+      main();
+    </script>
+  </body>
+</html>
