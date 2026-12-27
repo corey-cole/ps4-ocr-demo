@@ -34,7 +34,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from regional_observer_workbook.consts import FormName, Revision
-from regional_observer_workbook.form_original import load, load_bounding_boxes
+from regional_observer_workbook.form_original import load, load_bounding_boxes, load_schema
 
 REPO_DIR = Path(__file__).resolve().parent
 MODELS_DIR = REPO_DIR / "models"
@@ -112,6 +112,30 @@ def export_ps4_template_and_bboxes(assets_dir: Path) -> tuple[np.ndarray, int, i
     if bbox_grid.ndim != 3 or bbox_grid.shape[2] != 4:
         raise ValueError(f"Unexpected bbox shape: {bbox_grid.shape}")
     rows, cols, _ = bbox_grid.shape
+    schema = load_schema(revision=Revision.v2018, form_name=FormName.PS4)
+    schema_regions = schema.get("regions", {})
+    exported_regions: dict[str, dict] = {}
+    for col_idx in range(1, 7):
+        for sp in ("skj", "yft", "bet"):
+            rname = f"col-{col_idx}-{sp}"
+            if rname in schema_regions:
+                r = schema_regions[rname]
+                exported_regions[rname] = {
+                    "kind": "grid",
+                    "rows": int(r["rows"]),
+                    "cols": int(r["cols"]),
+                    "columnLabels": list(r.get("columnLabels", ["count", "sum"])),
+                    "grid": r["grid"],
+                }
+    if "page-totals" in schema_regions:
+        pt = schema_regions["page-totals"]
+        exported_regions["page-totals"] = {
+            "kind": "grid",
+            "rows": int(pt["rows"]),
+            "cols": int(pt["cols"]),
+            "grid": pt["grid"],
+        }
+
     payload = {
         "revision": Revision.v2018.value,
         "form": FormName.PS4.value,
@@ -122,10 +146,14 @@ def export_ps4_template_and_bboxes(assets_dir: Path) -> tuple[np.ndarray, int, i
         "cols": int(cols),
         "pairCount": int(cols // 2),
         "grid": bbox_grid.astype(int).tolist(),
+        "regions": exported_regions,
     }
     bbox_path = assets_dir / "ps4_2018_bboxes.json"
     bbox_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-    print(f"  [export] {bbox_path.relative_to(REPO_DIR)} (shape {rows}x{cols}x4)")
+    print(
+        f"  [export] {bbox_path.relative_to(REPO_DIR)} "
+        f"(shape {rows}x{cols}x4 + {len(exported_regions)} checksum regions)"
+    )
     return template, width, height
 
 

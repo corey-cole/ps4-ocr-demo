@@ -18,11 +18,18 @@ import {
 } from './align.js';
 import {
   extractGrayCellAsRgb,
+  preprocessChecksumNumericCell,
   preprocessNumericCell,
   preprocessSpeciesCell,
+  splitUnruledChecksumPair,
   toParseqTensor,
 } from './preprocess.js';
-import { buildSpeciesPriors, decodeNumericLogits, scoreSpeciesLogits } from './scoring.js';
+import {
+  buildSpeciesPriors,
+  decodeChecksumNumericLogits,
+  decodeNumericLogits,
+  scoreSpeciesLogits,
+} from './scoring.js';
 
 function joinUrl(base, rel) {
   return `${base.replace(/\/+$/, '')}/${rel.replace(/^\/+/, '')}`;
@@ -479,6 +486,26 @@ export class Ps4OcrPipeline {
 
     const lengthOnnxMs = performance.now() - tLengthOnnx;
     const lengthMs = performance.now() - tLength;
+
+    // 3. Optional Checksum OCR (column totals + page totals, strictly for verification)
+    let writtenChecksums = null;
+    let checksumsMs = 0;
+    if (this.bboxes?.regions) {
+      onProgress({
+        stage: 'checksums',
+        pct: 92,
+        message: 'Recognizing column & page checksums for verification...',
+      });
+      const tChk = performance.now();
+      writtenChecksums = await this._extractWrittenChecksums(
+        aligned.alignedGray,
+        aligned.width,
+        aligned.height,
+        { logPrior, alpha, vFloor, topK }
+      );
+      checksumsMs = performance.now() - tChk;
+    }
+
     const totalMs = performance.now() - tStart;
 
     const rows = descriptors.map((d, i) => ({
@@ -498,12 +525,13 @@ export class Ps4OcrPipeline {
     const estimatedFullPage120Ms =
       descriptors.length >= 120
         ? Math.round(totalMs)
-        : Math.round(alignMs + perPopulatedRowMs * 120);
+        : Math.round(alignMs + perPopulatedRowMs * 120 + checksumsMs);
 
     onProgress({ stage: 'done', pct: 100, message: `Processed ${descriptors.length} rows in ${Math.round(totalMs)} ms.` });
 
     return {
       rows,
+      writtenChecksums,
       alignedWidth: aligned.width,
       alignedHeight: aligned.height,
       alignedGray: aligned.alignedGray, // transferable ArrayBuffer back to main thread
@@ -520,7 +548,8 @@ export class Ps4OcrPipeline {
         lengthPreFilterMs: Math.round(lengthPreFilterMs),
         lengthOnnxMs: Math.round(lengthOnnxMs),
         lengthMs: Math.round(lengthMs),
-        ocrTotalMs: Math.round(speciesMs + lengthMs),
+        checksumsMs: Math.round(checksumsMs),
+        ocrTotalMs: Math.round(speciesMs + lengthMs + checksumsMs),
         totalMs: Math.round(totalMs),
         rowsProcessed: descriptors.length,
         activeSpeciesCells,
@@ -530,6 +559,166 @@ export class Ps4OcrPipeline {
         crossOriginIsolated: this.crossOriginIsolated,
       },
     };
+  }
+
+  /**
+   * OCR PS-4 column totals (`col-1..6-{skj,yft,bet}`) and `page-totals` (`4x12`)
+   * strictly for live verification in the triage UI (never emitted in CSV).
+   */
+  async _extractWrittenChecksums(alignedGray, alignedW, alignedH, { logPrior, alpha, vFloor, topK }) {
+    const regions = this.bboxes?.regions;
+    if (!regions) return null;
+
+    const [imgH, imgW] = this.metadata.img_size;
+    const faoVocab = this.metadata.fao_vocab;
+    const itos = this.metadata.itos;
+    const eosId = Number(this.metadata.eos_id);
+    const targetSpecies = ['SKJ', 'YFT', 'BET'];
+
+    const decodeChecksumNumericBatch = async (cells, maxDigits) => {
+      const results = cells.map(() => ({ value: null, confidence: 0.0, status: 'blank', rawText: '' }));
+      const activeIdx = [];
+      const tensors = [];
+      for (let i = 0; i < cells.length; i++) {
+        const cell = cells[i];
+        const prep = preprocessChecksumNumericCell(this.cv, cell.rgb, cell.width, cell.height, 4);
+        if (prep.hasInk) {
+          activeIdx.push(i);
+          tensors.push(toParseqTensor(this.cv, prep.rgb, prep.width, prep.height, imgH, imgW));
+        }
+      }
+      if (tensors.length === 0) return results;
+
+      const batchSize = 24;
+      const tensorLen = 3 * imgH * imgW;
+      for (let start = 0; start < tensors.length; start += batchSize) {
+        const end = Math.min(tensors.length, start + batchSize);
+        const curB = end - start;
+        const batchData = new Float32Array(curB * tensorLen);
+        for (let b = 0; b < curB; b++) {
+          batchData.set(tensors[start + b], b * tensorLen);
+        }
+        const batchTensor = new this.ort.Tensor('float32', batchData, [curB, 3, imgH, imgW]);
+        const outputs = await this.numericSession.run({ images: batchTensor });
+        const logits = outputs.logits.data;
+        const [, numSteps, vocabSize] = outputs.logits.dims;
+        const stride = numSteps * vocabSize;
+        for (let b = 0; b < curB; b++) {
+          const oi = activeIdx[start + b];
+          const slice = logits.subarray(b * stride, (b + 1) * stride);
+          results[oi] = decodeChecksumNumericLogits(slice, numSteps, vocabSize, itos, eosId, {
+            maxDigits,
+            minConf: 0.30,
+          });
+        }
+      }
+      return results;
+    };
+
+    // 1. Column totals (`col-1..6-{skj,yft,bet}`)
+    const colMeta = [];
+    const colCountCells = [];
+    const colSumCells = [];
+
+    for (let colIdx = 1; colIdx <= 6; colIdx++) {
+      for (const sp of targetSpecies) {
+        const reg = regions[`col-${colIdx}-${sp.toLowerCase()}`];
+        if (!reg?.grid?.[0] || reg.grid[0].length < 2) continue;
+        const b0 = reg.grid[0][0];
+        const b1 = reg.grid[0][1];
+        if (colIdx === 6) {
+          const ux = b0[0];
+          const uy = Math.min(b0[1], b1[1]);
+          const uw = b1[0] + b1[2] - b0[0];
+          const uh = Math.max(b0[1] + b0[3], b1[1] + b1[3]) - uy;
+          const union = extractGrayCellAsRgb(alignedGray, alignedW, alignedH, [ux, uy, uw, uh]);
+          const split = splitUnruledChecksumPair(
+            this.cv,
+            union.rgb,
+            union.width,
+            union.height,
+            b1[0] - b0[0]
+          );
+          colCountCells.push(split.left);
+          colSumCells.push(split.right);
+        } else {
+          colCountCells.push(extractGrayCellAsRgb(alignedGray, alignedW, alignedH, b0));
+          colSumCells.push(extractGrayCellAsRgb(alignedGray, alignedW, alignedH, b1));
+        }
+        colMeta.push({ colIndex: colIdx, species: sp });
+      }
+    }
+
+    const colCountPreds = await decodeChecksumNumericBatch(colCountCells, 2);
+    const colSumPreds = await decodeChecksumNumericBatch(colSumCells, 4);
+    const columns = colMeta.map((m, i) => ({
+      colIndex: m.colIndex,
+      species: m.species,
+      count: colCountPreds[i],
+      sum: colSumPreds[i],
+    }));
+
+    // 2. Page totals (`page-totals` 4x12)
+    const pageTotals = [];
+    const ptGrid = regions['page-totals']?.grid;
+    if (ptGrid && ptGrid.length >= 4) {
+      const nCols = Math.min(12, ptGrid[0].length);
+      const otherSpecies = [];
+      for (let c = 3; c < nCols; c++) {
+        const cell = extractGrayCellAsRgb(alignedGray, alignedW, alignedH, ptGrid[0][c]);
+        const inkCheck = preprocessChecksumNumericCell(this.cv, cell.rgb, cell.width, cell.height, 4);
+        if (!inkCheck.hasInk) {
+          otherSpecies.push({ code: '', confidence: 0.0 });
+        } else {
+          const trimX = Math.min(2, Math.floor(cell.width / 4));
+          const trimY = Math.min(2, Math.floor(cell.height / 4));
+          const tw = Math.max(4, cell.width - 2 * trimX);
+          const th = Math.max(4, cell.height - 2 * trimY);
+          const trimmedRgb = new Uint8Array(tw * th * 3);
+          for (let r = 0; r < th; r++) {
+            const srcStart = ((trimY + r) * cell.width + trimX) * 3;
+            trimmedRgb.set(cell.rgb.subarray(srcStart, srcStart + tw * 3), r * tw * 3);
+          }
+          const tensorData = toParseqTensor(this.cv, trimmedRgb, tw, th, imgH, imgW);
+          const inputTensor = new this.ort.Tensor('float32', tensorData, [1, 3, imgH, imgW]);
+          const outputs = await this.speciesSession.run({ image: inputTensor });
+          const scored = scoreSpeciesLogits(
+            new Float32Array(outputs.seq_scores.data),
+            new Float32Array(outputs.char_sums.data),
+            faoVocab,
+            { logPrior, alpha, visualFloor: vFloor, topK }
+          );
+          otherSpecies.push({ code: scored.code, confidence: scored.confidence });
+        }
+      }
+
+      const ptCountCells = [];
+      const ptSumCells = [];
+      const ptAvgCells = [];
+      for (let c = 0; c < nCols; c++) {
+        ptCountCells.push(extractGrayCellAsRgb(alignedGray, alignedW, alignedH, ptGrid[1][c]));
+        ptSumCells.push(extractGrayCellAsRgb(alignedGray, alignedW, alignedH, ptGrid[2][c]));
+        ptAvgCells.push(extractGrayCellAsRgb(alignedGray, alignedW, alignedH, ptGrid[3][c]));
+      }
+      const ptCountPreds = await decodeChecksumNumericBatch(ptCountCells, 3);
+      const ptSumPreds = await decodeChecksumNumericBatch(ptSumCells, 5);
+      const ptAvgPreds = await decodeChecksumNumericBatch(ptAvgCells, 3);
+
+      for (let c = 0; c < nCols; c++) {
+        const isTarget = c < 3;
+        pageTotals.push({
+          colIndex: c,
+          isTarget,
+          species: isTarget ? targetSpecies[c] : otherSpecies[c - 3].code,
+          speciesConf: isTarget ? 1.0 : otherSpecies[c - 3].confidence,
+          count: ptCountPreds[c],
+          sum: ptSumPreds[c],
+          avg: ptAvgPreds[c],
+        });
+      }
+    }
+
+    return { columns, pageTotals };
   }
 
   /**

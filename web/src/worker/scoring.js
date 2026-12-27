@@ -187,3 +187,126 @@ export function decodeNumericLogits(logitsSlice, numSteps, vocabSize, itos, eosI
     rejectedReason: rawText ? `non_numeric:${rawText}` : 'empty_decode',
   };
 }
+
+const CHECKSUM_HOMOGLYPHS = {
+  O: '0',
+  o: '0',
+  I: '1',
+  l: '1',
+  '|': '1',
+  i: '1',
+  Z: '2',
+  z: '2',
+  S: '5',
+  s: '5',
+  G: '6',
+  b: '6',
+  B: '8',
+};
+
+/**
+ * Decode numeric logits for a checksum cell (`col-1..6` or `page-totals`).
+ * Mirrors `decode_checksum_numbers` in `checksums.py`: distinguishes explicit `0`
+ * from blank/unreadable and applies conservative homoglyph fallback (`O->0`, `I->1`,
+ * `S->5`, etc.) strictly after unconstrained decoding.
+ */
+export function decodeChecksumNumericLogits(
+  logitsSlice,
+  numSteps,
+  vocabSize,
+  itos,
+  eosId,
+  { maxDigits = 5, minConf = 0.30 } = {}
+) {
+  const itosMap = new Map();
+  for (let i = 0; i < itos.length; i++) itosMap.set(itos[i], i);
+
+  const chars = [];
+  const stepProbs = [];
+  const stepOffsets = [];
+
+  for (let step = 0; step < numSteps; step++) {
+    const offset = step * vocabSize;
+    let maxLogit = -Infinity;
+    let bestId = 0;
+    for (let v = 0; v < vocabSize; v++) {
+      const val = logitsSlice[offset + v];
+      if (val > maxLogit) {
+        maxLogit = val;
+        bestId = v;
+      }
+    }
+    if (bestId === eosId) break;
+
+    let sumExp = 0;
+    for (let v = 0; v < vocabSize; v++) {
+      sumExp += Math.exp(logitsSlice[offset + v] - maxLogit);
+    }
+    chars.push(itos[bestId]);
+    stepProbs.push(1.0 / sumExp);
+    stepOffsets.push({ offset, maxLogit, sumExp });
+  }
+
+  const rawText = chars.join('').trim().replace(/[. ]+$/, '');
+  const digitRe = new RegExp(`^\\d{1,${maxDigits}}$`);
+
+  if (digitRe.test(rawText)) {
+    let logSum = 0;
+    for (let i = 0; i < rawText.length; i++) {
+      logSum += Math.log(Math.max(stepProbs[i], 1e-12));
+    }
+    const conf = rawText.length > 0 ? Math.exp(logSum) : 0.0;
+    return conf >= minConf
+      ? { value: parseInt(rawText, 10), confidence: conf, status: 'ok', rawText }
+      : { value: null, confidence: conf, status: 'unreadable', rawText };
+  }
+
+  const probOf = (stepInfo, ch) => {
+    const idx = itosMap.get(ch);
+    if (idx === undefined) return 0.0;
+    return Math.exp(logitsSlice[stepInfo.offset + idx] - stepInfo.maxLogit) / stepInfo.sumExp;
+  };
+
+  const mapped = [];
+  const mappedProbs = [];
+  let ok = rawText.length > 0;
+  for (let i = 0; i < rawText.length; i++) {
+    const ch = rawText[i];
+    const info = stepOffsets[i];
+    if (ch >= '0' && ch <= '9') {
+      mapped.push(ch);
+      mappedProbs.push(probOf(info, ch));
+    } else if (Object.prototype.hasOwnProperty.call(CHECKSUM_HOMOGLYPHS, ch)) {
+      const dch = CHECKSUM_HOMOGLYPHS[ch];
+      const pComb = Math.min(0.95, probOf(info, dch) + 0.85 * probOf(info, ch));
+      mapped.push(dch);
+      mappedProbs.push(pComb);
+    } else if (rawText.length === 1 && ch === 'D') {
+      const pZeroish = probOf(info, '0') + probOf(info, 'O') + probOf(info, 'o');
+      if (pZeroish >= 0.20) {
+        mapped.push('0');
+        mappedProbs.push(Math.min(0.90, pZeroish));
+      } else {
+        ok = false;
+        break;
+      }
+    } else {
+      ok = false;
+      break;
+    }
+  }
+
+  const cand = mapped.join('');
+  if (ok && digitRe.test(cand)) {
+    let logSum = 0;
+    for (let i = 0; i < mappedProbs.length; i++) {
+      logSum += Math.log(Math.max(mappedProbs[i], 1e-12));
+    }
+    const conf = Math.exp(logSum);
+    return conf >= minConf
+      ? { value: parseInt(cand, 10), confidence: conf, status: 'ok', rawText: `${rawText}->${cand}` }
+      : { value: null, confidence: conf, status: 'unreadable', rawText };
+  }
+
+  return { value: null, confidence: 0.0, status: 'unreadable', rawText };
+}

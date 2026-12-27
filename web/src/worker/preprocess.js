@@ -357,6 +357,373 @@ export function preprocessNumericCell(cv, cellRgb, w, h, pad = 4) {
 }
 
 /**
+ * Strip continuous horizontal/vertical printed border lines (>60% dark across full
+ * row/column) in the outer `edgePx` pixels of a binary CC mask only (never touching
+ * RGB pixels fed to PARSeq), so tall digits touching a slightly shifted box border
+ * do not merge into the border line.
+ */
+function stripBorderLinesFromMask(maskData, iw, ih, edgePx = 4) {
+  const limY = Math.min(edgePx, Math.floor(ih / 4));
+  const limX = Math.min(edgePx, Math.floor(iw / 4));
+  for (let r = 0; r < limY; r++) {
+    let sum = 0;
+    const base = r * iw;
+    for (let c = 0; c < iw; c++) sum += maskData[base + c];
+    if (sum / Math.max(1, iw) > 0.60) {
+      for (let c = 0; c < iw; c++) maskData[base + c] = 0;
+    }
+  }
+  for (let r = ih - limY; r < ih; r++) {
+    let sum = 0;
+    const base = r * iw;
+    for (let c = 0; c < iw; c++) sum += maskData[base + c];
+    if (sum / Math.max(1, iw) > 0.60) {
+      for (let c = 0; c < iw; c++) maskData[base + c] = 0;
+    }
+  }
+  for (let c = 0; c < limX; c++) {
+    let sum = 0;
+    for (let r = 0; r < ih; r++) sum += maskData[r * iw + c];
+    if (sum / Math.max(1, ih) > 0.60) {
+      for (let r = 0; r < ih; r++) maskData[r * iw + c] = 0;
+    }
+  }
+  for (let c = iw - limX; c < iw; c++) {
+    let sum = 0;
+    for (let r = 0; r < ih; r++) sum += maskData[r * iw + c];
+    if (sum / Math.max(1, ih) > 0.60) {
+      for (let r = 0; r < ih; r++) maskData[r * iw + c] = 0;
+    }
+  }
+}
+
+/**
+ * Port of `preprocess_checksum_numeric_cell` in `checksums.py`.
+ * Tuned for shorter 24-38 px PS-4 checksum boxes (strips lingering printed border
+ * lines from the CC mask and only rejects wide diagonal strike-throughs `aspect > 1.15`).
+ */
+export function preprocessChecksumNumericCell(cv, cellRgb, w, h, pad = 4) {
+  const ty = Math.max(2, pyRound(h * 0.08));
+  const by = Math.max(2, pyRound(h * 0.08));
+  const lx = Math.max(3, pyRound(w * 0.04));
+  const rx = Math.max(3, pyRound(w * 0.04));
+  const innerY1 = Math.min(h, Math.max(ty + 4, h - by));
+  const innerX1 = Math.min(w, Math.max(lx + 4, w - rx));
+  const inner = sliceRgb(cellRgb, w, lx, ty, innerX1, innerY1);
+  const iw = inner.width;
+  const ih = inner.height;
+
+  let innerRgbMat = null;
+  let grayMat = null;
+  let maskMat = null;
+  let labelsMat = null;
+  let statsMat = null;
+  let centroidsMat = null;
+
+  try {
+    innerRgbMat = new cv.Mat(ih, iw, cv.CV_8UC3);
+    innerRgbMat.data.set(inner.rgb);
+    grayMat = new cv.Mat();
+    cv.cvtColor(innerRgbMat, grayMat, cv.COLOR_RGB2GRAY);
+
+    const gray = grayMat.data;
+    const bg = percentileUint8(gray, 90);
+    const inkThresh = Math.min(210.0, bg - 45.0);
+
+    maskMat = new cv.Mat(ih, iw, cv.CV_8UC1);
+    const maskData = maskMat.data;
+    for (let i = 0; i < gray.length; i++) {
+      maskData[i] = gray[i] < inkThresh ? 1 : 0;
+    }
+    stripBorderLinesFromMask(maskData, iw, ih, 4);
+
+    labelsMat = new cv.Mat();
+    statsMat = new cv.Mat();
+    centroidsMat = new cv.Mat();
+    const nLbl = cv.connectedComponentsWithStats(
+      maskMat,
+      labelsMat,
+      statsMat,
+      centroidsMat,
+      8,
+      cv.CV_32S
+    );
+
+    const labels = labelsMat.data32S;
+    const stats = statsMat.data32S;
+    const minArea = Math.max(10, pyRound((ih / 32.0) ** 2 * 14));
+
+    const minGrayByLabel = new Uint8Array(nLbl);
+    minGrayByLabel.fill(255);
+    for (let i = 0; i < labels.length; i++) {
+      const lbl = labels[i];
+      if (lbl > 0 && gray[i] < minGrayByLabel[lbl]) {
+        minGrayByLabel[lbl] = gray[i];
+      }
+    }
+
+    const keptBoxes = [];
+    for (let k = 1; k < nLbl; k++) {
+      const base = k * 5;
+      const x = stats[base];
+      const y = stats[base + 1];
+      const cw = stats[base + 2];
+      const ch = stats[base + 3];
+      const area = stats[base + 4];
+
+      const hRatio = ch / Math.max(1, ih);
+      const aspect = cw / Math.max(1, ch);
+      const fillRatio = area / Math.max(1, cw * ch);
+      const touchesTop = y <= 1;
+      const touchesBot = y + ch >= ih - 2;
+      const touchesEdge = touchesTop || touchesBot || x <= 1 || x + cw >= iw - 2;
+
+      if (area < minArea || hRatio < 0.28) continue;
+      if (aspect > 2.5 && hRatio < 0.35) continue;
+      if (touchesTop && touchesBot && hRatio >= 0.92 && fillRatio < 0.30 && aspect > 1.15) {
+        continue;
+      }
+      if (bg - minGrayByLabel[k] < 85.0) continue;
+      if (touchesEdge && hRatio < 0.35) continue;
+
+      keptBoxes.push({ x0: x, y0: y, x1: x + cw, y1: y + ch, hRatio });
+    }
+
+    let maxHRatio = 0;
+    for (let i = 0; i < keptBoxes.length; i++) {
+      if (keptBoxes[i].hRatio > maxHRatio) maxHRatio = keptBoxes[i].hRatio;
+    }
+    if (keptBoxes.length === 0 || maxHRatio < 0.38) {
+      return { rgb: inner.rgb, width: iw, height: ih, hasInk: false };
+    }
+
+    let x0 = iw;
+    let y0 = ih;
+    let x1 = 0;
+    let y1 = 0;
+    for (let i = 0; i < keptBoxes.length; i++) {
+      const b = keptBoxes[i];
+      if (b.x0 < x0) x0 = b.x0;
+      if (b.y0 < y0) y0 = b.y0;
+      if (b.x1 > x1) x1 = b.x1;
+      if (b.y1 > y1) y1 = b.y1;
+    }
+
+    x0 = Math.max(0, x0 - pad);
+    x1 = Math.min(iw, x1 + pad);
+    y0 = Math.max(0, y0 - pad);
+    y1 = Math.min(ih, y1 + pad);
+
+    const minH = pyRound(ih * 0.65);
+    if (y1 - y0 < minH) {
+      const cy = Math.floor((y0 + y1) / 2);
+      y0 = Math.max(0, cy - Math.floor(minH / 2));
+      y1 = Math.min(ih, y0 + minH);
+      y0 = Math.max(0, y1 - minH);
+    }
+
+    const cropped = sliceRgb(inner.rgb, iw, x0, y0, x1, y1);
+    return { rgb: cropped.rgb, width: cropped.width, height: cropped.height, hasInk: true };
+  } finally {
+    if (centroidsMat) centroidsMat.delete();
+    if (statsMat) statsMat.delete();
+    if (labelsMat) labelsMat.delete();
+    if (maskMat) maskMat.delete();
+    if (grayMat) grayMat.delete();
+    if (innerRgbMat) innerRgbMat.delete();
+  }
+}
+
+/**
+ * Port of `split_unruled_checksum_pair` in `checksums.py`.
+ * Splits an unruled two-number checksum cell (PS-4 col 6) into `{ left, right }`.
+ */
+export function splitUnruledChecksumPair(cv, unionRgb, w, h, splitXPrior) {
+  const fallbackX = Math.max(8, Math.min(w - 8, Math.round(splitXPrior)));
+  const ty = Math.max(2, pyRound(h * 0.08));
+  const by = Math.max(2, pyRound(h * 0.08));
+  const lx = 3;
+  const rx = 3;
+  const innerY1 = Math.min(h, Math.max(ty + 4, h - by));
+  const innerX1 = Math.min(w, Math.max(lx + 4, w - rx));
+  const inner = sliceRgb(unionRgb, w, lx, ty, innerX1, innerY1);
+  const iw = inner.width;
+  const ih = inner.height;
+  const priorRel = Math.max(8, Math.min(iw - 8, fallbackX - lx));
+
+  let innerRgbMat = null;
+  let grayMat = null;
+  let maskMat = null;
+  let labelsMat = null;
+  let statsMat = null;
+  let centroidsMat = null;
+
+  try {
+    innerRgbMat = new cv.Mat(ih, iw, cv.CV_8UC3);
+    innerRgbMat.data.set(inner.rgb);
+    grayMat = new cv.Mat();
+    cv.cvtColor(innerRgbMat, grayMat, cv.COLOR_RGB2GRAY);
+
+    const gray = grayMat.data;
+    const bg = percentileUint8(gray, 90);
+    const inkThresh = Math.min(210.0, bg - 45.0);
+
+    maskMat = new cv.Mat(ih, iw, cv.CV_8UC1);
+    const maskData = maskMat.data;
+    for (let i = 0; i < gray.length; i++) {
+      maskData[i] = gray[i] < inkThresh ? 1 : 0;
+    }
+    stripBorderLinesFromMask(maskData, iw, ih, 4);
+
+    labelsMat = new cv.Mat();
+    statsMat = new cv.Mat();
+    centroidsMat = new cv.Mat();
+    const nLbl = cv.connectedComponentsWithStats(
+      maskMat,
+      labelsMat,
+      statsMat,
+      centroidsMat,
+      8,
+      cv.CV_32S
+    );
+
+    const labels = labelsMat.data32S;
+    const stats = statsMat.data32S;
+    const minArea = Math.max(10, pyRound((ih / 32.0) ** 2 * 14));
+
+    const minGrayByLabel = new Uint8Array(nLbl);
+    minGrayByLabel.fill(255);
+    for (let i = 0; i < labels.length; i++) {
+      const lbl = labels[i];
+      if (lbl > 0 && gray[i] < minGrayByLabel[lbl]) {
+        minGrayByLabel[lbl] = gray[i];
+      }
+    }
+
+    const comps = [];
+    for (let k = 1; k < nLbl; k++) {
+      const base = k * 5;
+      const x = stats[base];
+      const y = stats[base + 1];
+      const cw = stats[base + 2];
+      const ch = stats[base + 3];
+      const area = stats[base + 4];
+      if (area < minArea || ch / Math.max(1, ih) < 0.28) continue;
+      if (bg - minGrayByLabel[k] < 85.0) continue;
+      comps.push({ k, x0: x, y0: y, x1: x + cw, y1: y + ch, cw, ch, area });
+    }
+
+    if (comps.length < 2) {
+      return {
+        left: sliceRgb(unionRgb, w, 0, 0, fallbackX, h),
+        right: sliceRgb(unionRgb, w, fallbackX, 0, w, h),
+      };
+    }
+
+    comps.sort((a, b) => a.x0 - b.x0);
+
+    // Detect explicit handwritten '/' divider near priorRel
+    if (comps.length >= 3) {
+      for (let i = 1; i < comps.length - 1; i++) {
+        const c = comps[i];
+        const cx = 0.5 * (c.x0 + c.x1);
+        const hRatio = c.ch / Math.max(1, ih);
+        const fillRatio = c.area / Math.max(1, c.cw * c.ch);
+        if (
+          Math.abs(cx - priorRel) <= iw * 0.28 &&
+          hRatio >= 0.62 &&
+          fillRatio <= 0.42 &&
+          c.cw >= 4
+        ) {
+          let n = 0;
+          let sumX = 0;
+          let sumY = 0;
+          let sumXX = 0;
+          let sumYY = 0;
+          let sumXY = 0;
+          for (let r = c.y0; r < c.y1; r++) {
+            const rowOff = r * iw;
+            for (let col = c.x0; col < c.x1; col++) {
+              if (labels[rowOff + col] === c.k) {
+                n++;
+                sumX += col;
+                sumY += r;
+                sumXX += col * col;
+                sumYY += r * r;
+                sumXY += col * r;
+              }
+            }
+          }
+          if (n >= 12) {
+            const mx = sumX / n;
+            const my = sumY / n;
+            const vx = sumXX / n - mx * mx;
+            const vy = sumYY / n - my * my;
+            if (vx >= 2.25 && vy >= 4.0) {
+              const corr = (sumXY / n - mx * my) / Math.sqrt(vx * vy);
+              if (corr < -0.55) {
+                const leftCut = Math.max(8, Math.min(w - 8, c.x0 + lx));
+                const rightCut = Math.max(leftCut, Math.min(w - 8, c.x1 + lx));
+                return {
+                  left: sliceRgb(unionRgb, w, 0, 0, leftCut, h),
+                  right: sliceRgb(unionRgb, w, rightCut, 0, w, h),
+                };
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Group horizontally overlapping components into ink intervals
+    const intervals = [];
+    for (const c of comps) {
+      if (intervals.length === 0 || c.x0 > intervals[intervals.length - 1].x1 + 2) {
+        intervals.push({ x0: c.x0, x1: c.x1 });
+      } else {
+        intervals[intervals.length - 1].x1 = Math.max(intervals[intervals.length - 1].x1, c.x1);
+      }
+    }
+
+    if (intervals.length < 2) {
+      return {
+        left: sliceRgb(unionRgb, w, 0, 0, fallbackX, h),
+        right: sliceRgb(unionRgb, w, fallbackX, 0, w, h),
+      };
+    }
+
+    let bestSplit = null;
+    let bestScore = -1.0;
+    for (let i = 0; i < intervals.length - 1; i++) {
+      const gapL = intervals[i].x1;
+      const gapR = intervals[i + 1].x0;
+      const gapW = gapR - gapL;
+      const mid = 0.5 * (gapL + gapR);
+      const distFrac = Math.abs(mid - priorRel) / Math.max(1.0, iw);
+      if (distFrac > 0.35 || gapW < 3) continue;
+      const score = gapW * Math.max(0.1, 1.0 - 1.5 * distFrac);
+      if (score > bestScore) {
+        bestScore = score;
+        bestSplit = Math.round(mid);
+      }
+    }
+
+    const sx = bestSplit === null ? fallbackX : Math.max(8, Math.min(w - 8, bestSplit + lx));
+    return {
+      left: sliceRgb(unionRgb, w, 0, 0, sx, h),
+      right: sliceRgb(unionRgb, w, sx, 0, w, h),
+    };
+  } finally {
+    if (centroidsMat) centroidsMat.delete();
+    if (statsMat) statsMat.delete();
+    if (labelsMat) labelsMat.delete();
+    if (maskMat) maskMat.delete();
+    if (grayMat) grayMat.delete();
+    if (innerRgbMat) innerRgbMat.delete();
+  }
+}
+
+/**
  * Resize RGB uint8 crop to PARSeq [3, 32, 128] Float32Array normalized to [-1, 1].
  * Uses OpenCV bicubic interpolation (`cv.INTER_CUBIC`).
  */

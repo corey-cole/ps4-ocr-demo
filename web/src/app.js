@@ -1,3 +1,4 @@
+import { evaluateChecksums } from './checksums.js';
 import { APP_CONFIG } from './config.js';
 import { formatCliCsv, formatReviewedCsv, triggerTextDownload } from './csv.js';
 import {
@@ -22,6 +23,7 @@ const state = {
   alignedHeight: 0,
   alignedBaseCanvas: null,
   rows: [],
+  writtenChecksums: null,
   timings: null,
   alignment: null,
   priorsUsed: null,
@@ -198,18 +200,164 @@ function renderSummaryAndCsv() {
   const applyEdits = $('chk-apply-edits').checked;
   $('csv-preview').value = formatCliCsv(state.rows, { applyEdits });
 
+  const checksumReport = renderChecksums(applyEdits);
+
   $('diag-json').textContent = JSON.stringify(
     {
       file: state.currentFileName,
       timings: state.timings,
       priorsUsed: state.priorsUsed,
       alignment: state.alignment,
+      checksumSummary: checksumReport?.counts || null,
       templateFeatures: state.runtimeInfo?.templateFeatures,
       initTimings: state.runtimeInfo?.initTimings,
     },
     null,
     2
   );
+}
+
+function jumpToColumn(colIndex) {
+  const targetIdx = (colIndex - 1) * 20;
+  if (targetIdx >= state.rows.length) return;
+  if (state.filter !== 'all') {
+    state.filter = 'all';
+    document.querySelectorAll('.filter-tabs .tab').forEach((b) => {
+      b.classList.toggle('active', b.dataset.filter === 'all');
+    });
+    renderTable();
+  }
+  selectRow(targetIdx, true);
+}
+
+function renderChecksums(applyEdits) {
+  const card = $('checksum-card');
+  const report = evaluateChecksums(state.rows, state.writtenChecksums, { applyEdits });
+  if (!report) {
+    card.classList.add('hidden');
+    return null;
+  }
+
+  const activeCols = report.columnChecks.filter((c) => c.status !== 'blank');
+  const activePages = report.pageChecks.filter((p) => p.status !== 'blank');
+  if (activeCols.length === 0 && activePages.length === 0) {
+    card.classList.add('hidden');
+    return report;
+  }
+
+  card.classList.remove('hidden');
+
+  const pill = $('checksum-overall-pill');
+  const totalMismatch = report.counts.colMismatch + report.counts.pageMismatch;
+  const totalMatch = report.counts.colMatch + report.counts.pageMatch;
+  const totalUnreadable = report.counts.colUnreadable + report.counts.pageUnreadable;
+  if (totalMismatch > 0) {
+    pill.textContent = `✗ ${totalMismatch} Mismatch${totalMismatch === 1 ? '' : 'es'} · ${totalMatch} Match`;
+    pill.className = 'pill pill-err';
+  } else if (totalUnreadable > 0) {
+    pill.textContent = `✓ ${totalMatch} Match · ? ${totalUnreadable} Unreadable`;
+    pill.className = 'pill pill-warn';
+  } else {
+    pill.textContent = `✓ ${totalMatch} / ${totalMatch} Matched`;
+    pill.className = 'pill pill-ok';
+  }
+
+  // Group column checks by colIndex (1..6)
+  const colsContainer = $('checksum-columns');
+  colsContainer.innerHTML = '';
+  for (let colIdx = 1; colIdx <= 6; colIdx++) {
+    const items = report.columnChecks.filter((c) => c.colIndex === colIdx && c.status !== 'blank');
+    if (items.length === 0) continue;
+
+    const tile = document.createElement('button');
+    tile.type = 'button';
+    const hasMismatch = items.some((i) => i.status === 'mismatch');
+    const hasUnreadable = items.some((i) => i.status === 'unreadable');
+    const hasSkipped = items.every((i) => i.status === 'skipped');
+    const tileState = hasMismatch
+      ? 'mismatch'
+      : hasUnreadable
+        ? 'unreadable'
+        : hasSkipped
+          ? 'skipped'
+          : 'match';
+    tile.className = `chk-col-tile chk-${tileState}`;
+    tile.title = `Click to jump to Column ${colIdx} (rows ${(colIdx - 1) * 20 + 1}–${colIdx * 20})`;
+    tile.addEventListener('click', () => jumpToColumn(colIdx));
+
+    const header = document.createElement('div');
+    header.className = 'chk-col-head';
+    header.innerHTML = `<strong>Col ${colIdx}</strong><span class="muted">rows ${(colIdx - 1) * 20 + 1}–${colIdx * 20}</span>`;
+    tile.appendChild(header);
+
+    for (const item of items) {
+      const line = document.createElement('div');
+      line.className = `chk-line chk-line-${item.status}`;
+      const icon =
+        item.status === 'match'
+          ? '✓'
+          : item.status === 'mismatch'
+            ? '✗'
+            : item.status === 'skipped'
+              ? '–'
+              : '?';
+      const wCnt = item.writtenCount === null ? '?' : item.writtenCount;
+      const wSum = item.writtenSum === null ? '?' : item.writtenSum;
+      let detail = `${item.computedCount}/${item.computedSum}`;
+      if (item.status === 'mismatch') {
+        const deltas = [];
+        if (item.countStatus === 'mismatch' && item.writtenCount !== null) {
+          const d = item.computedCount - item.writtenCount;
+          deltas.push(`n${d >= 0 ? '+' : ''}${d}`);
+        }
+        if (item.sumStatus === 'mismatch' && item.writtenSum !== null) {
+          const d = item.computedSum - item.writtenSum;
+          deltas.push(`Σ${d >= 0 ? '+' : ''}${d}`);
+        }
+        detail = `${item.computedCount}/${item.computedSum} vs ${wCnt}/${wSum}${deltas.length ? ` (${deltas.join(', ')})` : ''}`;
+      } else if (item.status === 'unreadable') {
+        detail = `${item.computedCount}/${item.computedSum} vs ${wCnt}/${wSum}`;
+      } else if (item.status === 'skipped') {
+        detail = `written ${wCnt}/${wSum} (increase Row Scope)`;
+      }
+      line.innerHTML = `<span class="chk-icon">${icon}</span><span class="chk-sp">${item.species}</span><span class="mono chk-val">${detail}</span>`;
+      tile.appendChild(line);
+    }
+    colsContainer.appendChild(tile);
+  }
+
+  // Page totals strip
+  const pageContainer = $('checksum-page-totals');
+  pageContainer.innerHTML = '';
+  if (activePages.length > 0) {
+    const lbl = document.createElement('span');
+    lbl.className = 'chk-page-label';
+    lbl.textContent = 'Page Totals:';
+    pageContainer.appendChild(lbl);
+
+    for (const p of activePages) {
+      const chip = document.createElement('span');
+      chip.className = `chk-page-chip chk-${p.status}`;
+      const icon =
+        p.status === 'match'
+          ? '✓'
+          : p.status === 'mismatch'
+            ? '✗'
+            : p.status === 'skipped'
+              ? '–'
+              : '?';
+      const sp = p.species || `Other #${p.colIndex - 2}`;
+      const wCnt = p.writtenCount === null ? '?' : p.writtenCount;
+      const wSum = p.writtenSum === null ? '?' : p.writtenSum;
+      const wAvg = p.writtenAvg === null ? '?' : p.writtenAvg;
+      const cAvg = p.computedAvg === null ? '-' : p.computedAvg.toFixed(1);
+      chip.textContent = `${icon} ${sp} ${p.computedCount}/${p.computedSum} (written ${wCnt}/${wSum}/${wAvg})`;
+      chip.title = `Page total ${sp}: computed count=${p.computedCount}, sum=${p.computedSum}, avg=${cAvg} | written=${wCnt}/${wSum}/${wAvg}`;
+      pageContainer.appendChild(chip);
+    }
+  }
+
+  return report;
 }
 
 function renderTable() {
@@ -496,6 +644,7 @@ async function runScan(blob, fileName) {
       result.alignedHeight
     );
     state.rows = result.rows.map(createRowState);
+    state.writtenChecksums = result.writtenChecksums || null;
     state.timings = result.timings;
     state.alignment = result.alignment;
     state.priorsUsed = result.priorsUsed;

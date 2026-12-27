@@ -85,7 +85,7 @@ The script reads `clc_test_scan.png` and writes `output.csv`:
 .venv/bin/python main.py --align brisk --input path/to/scan.png --output out.csv
 ```
 
-Alignment supports two selectable modes using precomputed PS-4 Rev. 2018 template keypoints & descriptors cached at `models/ps4_2018_template_features.json` (auto-generated on first run, or built explicitly via `.venv/bin/python alignment.py`):
+Alignment uses the precomputed PS-4 Rev. 2018 template keypoints & descriptors packaged in `regional-observer-workbook>=1.0.0` (`page1.features.json`) and supports two selectable modes:
 * `--align orb` *(default)*: full-scale (`1.0×`) ORB with 1,500 keypoints (`BFMatcher` top 20% + RANSAC)
 * `--align brisk`: half-scale (`0.5×`) BRISK with top 2,000 keypoints (`BFMatcher` mutual cross-check + RANSAC, ~2.3× faster alignment in native OpenCV)
 
@@ -102,13 +102,7 @@ The example scan (`clc_test_scan.png`) is a 2018 revision PS-4 document scanner 
 # Phone photo pipeline (page-quad rectification + shadow flattening + BRISK + grid snapping)
 .venv/bin/python main.py --mode camera --align brisk --input photo.jpg --output out.csv --debug-dir /tmp/ps4-debug
 
-# Optional: one-time chessboard lens calibration for a specific phone camera
-.venv/bin/python camera_calibration.py \
-    --images "cal_photos/*.jpg" --cols 9 --rows 6 \
-    --camera-model "Moto G Power (XT2617V)" \
-    --out models/moto_g_power_xt2617v.cal.json
-
-# Run with optional lens undistortion
+# Run with optional lens undistortion (profile built via regional_observer_workbook.camera_calibration)
 .venv/bin/python main.py --mode camera --align brisk \
     --camera-cal models/moto_g_power_xt2617v.cal.json \
     --input photo.jpg --output out.csv

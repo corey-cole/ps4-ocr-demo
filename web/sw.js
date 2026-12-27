@@ -20,6 +20,7 @@ const SHELL_FILES = [
   './src/config.js',
   './src/app.js',
   './src/state.js',
+  './src/checksums.js',
   './src/csv.js',
   './src/worker-client.js',
   './src/worker/ocr-worker.js',

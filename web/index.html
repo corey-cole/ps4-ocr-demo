@@ -194,6 +194,19 @@
         </div>
       </section>
 
+      <!-- Checksum Verification Strip (verification only, not included in CSV) -->
+      <section id="checksum-card" class="card checksum-card hidden">
+        <div class="card-header">
+          <div class="checksum-title-row">
+            <h2>Checksum Verification</h2>
+            <span id="checksum-overall-pill" class="pill pill-neutral">—</span>
+          </div>
+          <span class="muted">Verification only · recomputes live as you edit · omitted from CSV</span>
+        </div>
+        <div id="checksum-columns" class="checksum-grid"></div>
+        <div id="checksum-page-totals" class="checksum-page-strip"></div>
+      </section>
+
       <!-- Main Split Workspace -->
       <section id="workspace" class="workspace hidden">
         <!-- Left: Triage & Results Table -->

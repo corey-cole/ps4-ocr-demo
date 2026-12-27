@@ -8,28 +8,27 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from regional_observer_workbook.consts import FormName, Revision
-from regional_observer_workbook.form_original import load_bounding_boxes
-from regional_observer_workbook.operations import get_cell, image_as_grayscale
-
-from alignment import (
+from regional_observer_workbook.alignment import (
     BRISK_MAX_FEATURES,
     BRISK_SCALE,
     ORB_MAX_FEATURES,
     align_camera_scan,
     align_document,
     align_scan,
-    build_template_features,
     detect_document_quad,
     load_template_features,
+    load_template_features_from_file,
     save_template_features,
-    snap_sample_grid,
+    snap_grid,
 )
-from camera_calibration import (
+from regional_observer_workbook.camera_calibration import (
     CameraCalibration,
     load_calibration,
     save_calibration,
 )
+from regional_observer_workbook.consts import FormName, Revision
+from regional_observer_workbook.form_original import load_bounding_boxes
+from regional_observer_workbook.operations import get_cell, image_as_grayscale
 from main import (
     EXPECTED_RESULTS,
     NUMERIC_MODEL_PATH,
@@ -51,7 +50,7 @@ def _expected_rows() -> list[tuple[str, int]]:
 class TestAlignmentAndPrecomputedFeatures(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.bundle = build_template_features()
+        cls.bundle = load_template_features(revision=Revision.v2018, form_name=FormName.PS4)
         cls.scan_gray = image_as_grayscale(cv2.imread(str(REPO_DIR / "clc_test_scan.png")))
         assert cls.scan_gray is not None
         cls.bbox_grid = load_bounding_boxes(
@@ -74,7 +73,7 @@ class TestAlignmentAndPrecomputedFeatures(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out_path = Path(tmp) / "template_features.json"
             save_template_features(self.bundle, out_path)
-            loaded = load_template_features(out_path)
+            loaded = load_template_features_from_file(out_path)
 
             self.assertEqual(loaded.width, self.bundle.width)
             self.assertEqual(loaded.height, self.bundle.height)
@@ -111,7 +110,7 @@ class TestAlignmentAndPrecomputedFeatures(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cache_path = Path(tmp) / "ps4_2018_template_features.json"
             save_template_features(self.bundle, cache_path)
-            loaded = load_template_features(cache_path)
+            loaded = load_template_features_from_file(cache_path)
 
             for algo in ("orb", "brisk"):
                 res = align_scan(self.scan_gray, loaded.algorithms[algo])
@@ -237,7 +236,7 @@ def _synthesize_phone_photo(
 class TestPhoneCameraPipeline(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.bundle = build_template_features()
+        cls.bundle = load_template_features(revision=Revision.v2018, form_name=FormName.PS4)
         cls.scan_gray = image_as_grayscale(cv2.imread(str(REPO_DIR / "clc_test_scan.png")))
         assert cls.scan_gray is not None
         cls.bbox_grid = load_bounding_boxes(
@@ -311,7 +310,7 @@ class TestPhoneCameraPipeline(unittest.TestCase):
             photo, cal = _synthesize_phone_photo(self.scan_gray, **kwargs)
             res = align_camera_scan(photo, brisk_tpl, calibration=cal)
             self.assertTrue(res.diagnostics["quad_detected"], f"[{name}] quad not detected")
-            snapped_grid, g_diag = snap_sample_grid(res.aligned_gray, self.bbox_grid)
+            snapped_grid, g_diag = snap_grid(res.aligned_gray, self.bbox_grid)
             self.assertTrue(g_diag["grid_snapped"])
             self._assert_ocr_parity(res.aligned_gray, snapped_grid, name)
 
@@ -327,7 +326,7 @@ class TestPhoneCameraPipeline(unittest.TestCase):
         curl_dy = 6.0 * np.sin(2.0 * np.pi * yy / float(h) + 0.4) + 3.0 * np.cos(np.pi * xx / float(w))
         curled = cv2.remap(base, xx, yy - curl_dy, interpolation=cv2.INTER_LINEAR, borderValue=255)
 
-        snapped_grid, g_diag = snap_sample_grid(curled, self.bbox_grid)
+        snapped_grid, g_diag = snap_grid(curled, self.bbox_grid)
         self.assertGreaterEqual(g_diag["max_dy_px"], 4)
         self._assert_ocr_parity(curled, snapped_grid, "curled_page")
 

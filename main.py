@@ -14,6 +14,16 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 from PIL import Image
+from regional_observer_workbook.alignment import (
+    SUPPORTED_ALGORITHMS,
+    SUPPORTED_MODES,
+    align_document,
+    build_template_features,
+    load_template_features,
+    load_template_features_from_file,
+    snap_grid,
+)
+from regional_observer_workbook.camera_calibration import load_calibration
 from regional_observer_workbook.consts import FormName, Revision
 from regional_observer_workbook.form_original import load_bounding_boxes
 from regional_observer_workbook.operations import (
@@ -21,16 +31,7 @@ from regional_observer_workbook.operations import (
     image_as_grayscale,
 )
 
-from alignment import (
-    DEFAULT_TEMPLATE_FEATURES_PATH,
-    SUPPORTED_ALGORITHMS,
-    SUPPORTED_MODES,
-    align_document,
-    build_template_features,
-    load_or_build_template_features,
-    snap_sample_grid,
-)
-from camera_calibration import load_calibration
+from checksums import format_checksum_report, verify_ps4_checksums
 
 LOGGER = logging.getLogger(__name__)
 
@@ -399,7 +400,7 @@ def parse_args() -> argparse.Namespace:
         "--camera-cal",
         type=Path,
         default=None,
-        help="Optional camera calibration JSON (from camera_calibration.py) for lens undistortion.",
+        help="Optional camera calibration JSON for lens undistortion.",
     )
     parser.add_argument(
         "--snap-grid",
@@ -422,18 +423,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--template-features",
         type=Path,
-        default=DEFAULT_TEMPLATE_FEATURES_PATH,
-        help="Path to precomputed PS-4 template features JSON (auto-generated if missing).",
+        default=None,
+        help="Optional external template features JSON (defaults to packaged regional-observer-workbook features).",
     )
     parser.add_argument(
         "--no-precomputed-features",
         action="store_true",
-        help="Compute template features on the fly instead of loading/writing the precomputed cache.",
-    )
-    parser.add_argument(
-        "--rebuild-features",
-        action="store_true",
-        help="Force regeneration of the precomputed PS-4 template features JSON before aligning.",
+        help="Compute template features on the fly instead of loading packaged precomputed features.",
     )
     parser.add_argument(
         "--priors",
@@ -458,6 +454,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable smoothed species priors (use uniform closed-vocabulary scoring).",
     )
+    parser.add_argument(
+        "--verify-checksums",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="OCR column/page checksums to cross-check sample rows (verification only, not written to CSV).",
+    )
     return parser.parse_args()
 
 
@@ -472,13 +474,13 @@ def main() -> None:
         raise ValueError(f"Unable to load scan image: {args.input}")
 
     if args.no_precomputed_features:
-        bundle = build_template_features(algorithms=(args.align,))
-    else:
-        bundle = load_or_build_template_features(
-            cache_path=args.template_features,
-            rebuild=args.rebuild_features,
-            save_cache=True,
+        bundle = build_template_features(
+            algorithms=(args.align,), revision=Revision.v2018, form_name=FormName.PS4
         )
+    elif args.template_features is not None:
+        bundle = load_template_features_from_file(args.template_features)
+    else:
+        bundle = load_template_features(revision=Revision.v2018, form_name=FormName.PS4)
 
     calibration = load_calibration(args.camera_cal) if args.camera_cal else None
     t_align = time.perf_counter()
@@ -498,7 +500,7 @@ def main() -> None:
         else (align_result.diagnostics.get("mode") == "camera")
     )
     if use_snap:
-        bbox_grid, _ = snap_sample_grid(
+        bbox_grid, _ = snap_grid(
             align_result.aligned_gray, bbox_grid, debug_dir=args.debug_dir
         )
 
@@ -544,6 +546,27 @@ def main() -> None:
             resultswriter.writerow(
                 [species_code, f"{species_conf:.4f}", length, f"{length_conf:.4f}"]
             )
+
+    if args.verify_checksums:
+        sample_pairs = [
+            (sp, ln)
+            for (sp, _), (ln, _) in zip_longest(
+                species_results, length_results, fillvalue=("", 0)
+            )
+        ]
+        report = verify_ps4_checksums(
+            aligned_rgb,
+            sample_pairs,
+            snap_page_totals=use_snap,
+            priors_path=priors_path,
+            prior_alpha=prior_alpha,
+            visual_floor=args.visual_floor,
+        )
+        summary_text = format_checksum_report(report)
+        if report.has_mismatches:
+            LOGGER.warning("\n%s", summary_text)
+        else:
+            LOGGER.info("\n%s", summary_text)
 
 
 if __name__ == "__main__":
