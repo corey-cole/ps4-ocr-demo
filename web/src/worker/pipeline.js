@@ -17,6 +17,10 @@ import {
   snapSampleGrid,
 } from './align.js';
 import {
+  buildAsciiAllowedIndices,
+  ocrPs4FreeTextFields,
+} from './ppocr.js';
+import {
   extractGrayCellAsRgb,
   preprocessChecksumNumericCell,
   preprocessNumericCell,
@@ -83,6 +87,10 @@ export class Ps4OcrPipeline {
     this.templateFeatures = null; // { width, height, generator, algorithms: { orb, brisk } }
     this.speciesSession = null;
     this.numericSession = null;
+    this.ppocrDetSession = null;
+    this.ppocrRecSession = null;
+    this.ppocrChars = null;
+    this.ppocrAsciiAllowed = null;
     this.numThreads = 1;
     this.crossOriginIsolated = Boolean(self.crossOriginIsolated);
 
@@ -168,7 +176,7 @@ export class Ps4OcrPipeline {
     this.speciesSession = await this.ort.InferenceSession.create(spModelBuf, sessionOptions);
     const speciesLoadMs = performance.now() - tSpModel;
 
-    onProgress({ stage: 'numeric_model', pct: 75, message: 'Loading PARSeq-tiny INT8 numeric model (9.1 MB)...' });
+    onProgress({ stage: 'numeric_model', pct: 70, message: 'Loading PARSeq-tiny INT8 numeric model (9.1 MB)...' });
     const tNumModel = performance.now();
     const numModelResp = await fetch(joinUrl(config.modelBaseUrl, 'parseq_tiny_ar_int8.onnx'));
     if (!numModelResp.ok) throw new Error(`Failed to fetch numeric ONNX model (${numModelResp.status})`);
@@ -176,10 +184,39 @@ export class Ps4OcrPipeline {
     this.numericSession = await this.ort.InferenceSession.create(numModelBuf, sessionOptions);
     const numericLoadMs = performance.now() - tNumModel;
 
+    // Optional PP-OCRv6_tiny models (6.24 MB total) for free-text header & comment fields
+    let ppocrLoadMs = 0;
+    onProgress({ stage: 'ppocr_model', pct: 86, message: 'Loading PP-OCRv6_tiny free-text models (6.2 MB)...' });
+    const tPpocr = performance.now();
+    try {
+      const [detResp, recResp, dictResp] = await Promise.all([
+        fetch(joinUrl(config.modelBaseUrl, 'ppocrv6_tiny_det.onnx')),
+        fetch(joinUrl(config.modelBaseUrl, 'ppocrv6_tiny_rec.onnx')),
+        fetch(joinUrl(config.modelBaseUrl, 'ppocrv6_dict.json')),
+      ]);
+      if (detResp.ok && recResp.ok && dictResp.ok) {
+        const [detBuf, recBuf, dictJson] = await Promise.all([
+          detResp.arrayBuffer(),
+          recResp.arrayBuffer(),
+          dictResp.json(),
+        ]);
+        this.ppocrDetSession = await this.ort.InferenceSession.create(detBuf, sessionOptions);
+        this.ppocrRecSession = await this.ort.InferenceSession.create(recBuf, sessionOptions);
+        this.ppocrChars = dictJson.chars;
+        this.ppocrAsciiAllowed = buildAsciiAllowedIndices(this.ppocrChars);
+      }
+    } catch {
+      this.ppocrDetSession = null;
+      this.ppocrRecSession = null;
+    }
+    ppocrLoadMs = performance.now() - tPpocr;
+
     this.initTimings = {
       templateFeaturesMs: Math.round(templateFeaturesMs),
       speciesLoadMs: Math.round(speciesLoadMs),
       numericLoadMs: Math.round(numericLoadMs),
+      ppocrLoadMs: Math.round(ppocrLoadMs),
+      ppocrLoaded: Boolean(this.ppocrDetSession && this.ppocrRecSession),
       totalInitMs: Math.round(performance.now() - t0),
     };
     this.initialized = true;
@@ -506,6 +543,37 @@ export class Ps4OcrPipeline {
       checksumsMs = performance.now() - tChk;
     }
 
+    // 4. Optional Free-Text OCR (PP-OCRv6_tiny on header & sampling protocol comments)
+    let freeText = null;
+    let freeTextMs = 0;
+    if (this.bboxes?.regions && this.ppocrDetSession && this.ppocrRecSession && this.ppocrChars) {
+      onProgress({
+        stage: 'free_text',
+        pct: 96,
+        message: 'Recognizing form header & sampling protocol comments (PP-OCRv6_tiny)...',
+      });
+      const tFt = performance.now();
+      freeText = await ocrPs4FreeTextFields(
+        this.cv,
+        this.ort,
+        aligned.alignedGray,
+        aligned.width,
+        aligned.height,
+        this.bboxes.regions,
+        {
+          detSession: this.ppocrDetSession,
+          recSession: this.ppocrRecSession,
+          chars: this.ppocrChars,
+          allowedIndices: this.ppocrAsciiAllowed,
+          numericSession: this.numericSession,
+          itos: this.metadata.itos,
+          eosId: Number(this.metadata.eos_id),
+          parseqImgSize: this.metadata.img_size,
+        }
+      );
+      freeTextMs = performance.now() - tFt;
+    }
+
     const totalMs = performance.now() - tStart;
 
     const rows = descriptors.map((d, i) => ({
@@ -525,13 +593,14 @@ export class Ps4OcrPipeline {
     const estimatedFullPage120Ms =
       descriptors.length >= 120
         ? Math.round(totalMs)
-        : Math.round(alignMs + perPopulatedRowMs * 120 + checksumsMs);
+        : Math.round(alignMs + perPopulatedRowMs * 120 + checksumsMs + freeTextMs);
 
     onProgress({ stage: 'done', pct: 100, message: `Processed ${descriptors.length} rows in ${Math.round(totalMs)} ms.` });
 
     return {
       rows,
       writtenChecksums,
+      freeText,
       alignedWidth: aligned.width,
       alignedHeight: aligned.height,
       alignedGray: aligned.alignedGray, // transferable ArrayBuffer back to main thread
@@ -549,7 +618,8 @@ export class Ps4OcrPipeline {
         lengthOnnxMs: Math.round(lengthOnnxMs),
         lengthMs: Math.round(lengthMs),
         checksumsMs: Math.round(checksumsMs),
-        ocrTotalMs: Math.round(speciesMs + lengthMs + checksumsMs),
+        freeTextMs: Math.round(freeTextMs),
+        ocrTotalMs: Math.round(speciesMs + lengthMs + checksumsMs + freeTextMs),
         totalMs: Math.round(totalMs),
         rowsProcessed: descriptors.length,
         activeSpeciesCells,

@@ -32,6 +32,7 @@ from regional_observer_workbook.operations import (
 )
 
 from checksums import format_checksum_report, verify_ps4_checksums
+from free_text import format_free_text_report, ocr_ps4_free_text_fields, ppocrv6_models_available
 
 LOGGER = logging.getLogger(__name__)
 
@@ -460,6 +461,12 @@ def parse_args() -> argparse.Namespace:
         default=True,
         help="OCR column/page checksums to cross-check sample rows (verification only, not written to CSV).",
     )
+    parser.add_argument(
+        "--free-text",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="OCR PS-4 header & sampling protocol comment fields via PP-OCRv6_tiny ONNX (logged, not written to CSV).",
+    )
     return parser.parse_args()
 
 
@@ -567,6 +574,17 @@ def main() -> None:
             LOGGER.warning("\n%s", summary_text)
         else:
             LOGGER.info("\n%s", summary_text)
+
+    if args.free_text:
+        if ppocrv6_models_available():
+            t_ft = time.perf_counter()
+            ft_results = ocr_ps4_free_text_fields(aligned_rgb, is_rgb=True)
+            ft_ms = (time.perf_counter() - t_ft) * 1000.0
+            LOGGER.info("\n%s (%.0f ms)", format_free_text_report(ft_results), ft_ms)
+        else:
+            LOGGER.info(
+                "Skipping free-text OCR (PP-OCRv6_tiny models not found; run `.venv/bin/python free_text.py --download`)."
+            )
 
 
 if __name__ == "__main__":

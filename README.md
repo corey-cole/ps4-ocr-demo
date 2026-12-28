@@ -10,7 +10,12 @@ It integrates the following technologies:
 * [ONNX Runtime](https://onnxruntime.ai/) for lightweight, PyTorch-free CPU inference
 * [PARSeq-tiny](https://github.com/baudm/parseq) (Apache 2.0, ~6M parameters) exported to dynamic INT8 ONNX (~15.5 MB total across both models):
   * `models/parseq_tiny_fao_vocab_int8.onnx` (~6.5 MB): single-call closed-vocabulary scorer over the valid 3-letter FAO species codes in `fao_vocab.txt`, returning exact posterior probabilities
-  * `models/parseq_tiny_ar_int8.onnx` (~9.1 MB): unconstrained autoregressive decoder for 1–3 digit handwritten lengths
+  * `models/parseq_tiny_ar_int8.onnx` (~9.1 MB): unconstrained autoregressive decoder for 1–3 digit handwritten lengths and column/page checksum verification
+* [PP-OCRv6_tiny](https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_det_onnx) (Apache 2.0, 6.24 MB FP32 ONNX total, pure ONNXRuntime + OpenCV with zero `paddleocr` dependency):
+  * `models/ppocrv6_tiny_det.onnx` (1.78 MB) + `models/ppocrv6_tiny_rec.onnx` (4.46 MB) + `models/ppocrv6_dict.json`: free-text form header fields (`observer-name`, `vessel-name`, `trip-id`) and multiline `sampling-protocol-comments`
+
+> **Model Routing Note (`PARSeq-tiny` vs. `PP-OCRv6_tiny` on `Page ___ of ___`):**
+> `PP-OCRv6_tiny_det` is a DBNet text-*line* detector trained to find multi-character horizontal lines; on isolated single-digit vertical strokes such as a handwritten `1` (e.g., `PAGE 1 OF 6` or `PAGE 1 OF 1`), DBNet frequently drops the lone stroke (`det_boxes = []`) and returns only the second number (`"6"`). Because `PARSeq-tiny` + our OpenCV connected-component filter is already loaded for length and checksum recognition, the `page` field's left/right halves are routed through `PARSeq-tiny` instead—recovering `"1 of 6"` and `"1 of 1"` cleanly while reserving `PP-OCRv6_tiny` for multi-character words and multiline comments.
 
 When the sample script is executed against the test scan (`clc_test_scan.png`), full end-to-end execution (form alignment, model loading, and inference for all 15 rows) takes **~1.1 seconds on CPU** (~0.8s OCR including model load) with no GPU, PyTorch, or Hugging Face Transformers required at runtime.
 
@@ -121,10 +126,10 @@ species_code,species_confidence,length,length_confidence
 
 ### Tests
 
-Run the unit and regression tests (including alignment/precomputed-feature parity and 20 anonymized empty/noisy length cell fixtures under `fixtures/empty_lengths/`):
+Run the unit and regression tests (including alignment/precomputed-feature parity, checksum verification, PP-OCRv6_tiny free-text OCR, and 20 anonymized empty/noisy length cell fixtures under `fixtures/empty_lengths/`):
 
 ```bash
-.venv/bin/python -m unittest -v test_priors.py test_numeric_filter.py test_alignment.py
+.venv/bin/python -m unittest -v test_priors.py test_numeric_filter.py test_alignment.py test_checksums.py test_free_text.py
 ```
 
 ---

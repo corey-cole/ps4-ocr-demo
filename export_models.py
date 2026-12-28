@@ -264,6 +264,14 @@ def main() -> None:
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"Wrote runtime metadata to {meta_path}")
 
+    from free_text import ensure_ppocrv6_models
+
+    det_p, rec_p, dict_p = ensure_ppocrv6_models(args.out_dir)
+    print(
+        f"Prepared PP-OCRv6_tiny ONNX: {det_p.name} ({det_p.stat().st_size / 1e6:.2f} MB), "
+        f"{rec_p.name} ({rec_p.stat().st_size / 1e6:.2f} MB), {dict_p.name}"
+    )
+
 
 if __name__ == "__main__":
     main()

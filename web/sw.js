@@ -28,6 +28,7 @@ const SHELL_FILES = [
   './src/worker/align.js',
   './src/worker/preprocess.js',
   './src/worker/scoring.js',
+  './src/worker/ppocr.js',
   './assets/manifest.json',
 ];
 
@@ -49,7 +50,10 @@ async function resolveCachePlan() {
 }
 
 function isImmutableAssetPath(pathname) {
-  return pathname.includes('/assets/') && !pathname.endsWith('/manifest.json');
+  // Keep heavy WASM/ONNX/PNG/vendor assets Cache-First; treat small JSON config/bbox
+  // files under /assets/ as Network-First (with Cache Fallback) so deploys never serve
+  // stale schemas on a normal reload.
+  return pathname.includes('/assets/') && !pathname.endsWith('.json');
 }
 
 self.addEventListener('install', (event) => {

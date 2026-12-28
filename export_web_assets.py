@@ -36,6 +36,14 @@ import numpy as np
 from regional_observer_workbook.consts import FormName, Revision
 from regional_observer_workbook.form_original import load, load_bounding_boxes, load_schema
 
+from free_text import (
+    FREE_TEXT_FIELD_SPECS,
+    PPOCR_DET_FILENAME,
+    PPOCR_DICT_FILENAME,
+    PPOCR_REC_FILENAME,
+    ensure_ppocrv6_models,
+)
+
 REPO_DIR = Path(__file__).resolve().parent
 MODELS_DIR = REPO_DIR / "models"
 WEB_ASSETS_DIR = REPO_DIR / "web" / "assets"
@@ -135,6 +143,13 @@ def export_ps4_template_and_bboxes(assets_dir: Path) -> tuple[np.ndarray, int, i
             "cols": int(pt["cols"]),
             "grid": pt["grid"],
         }
+    for region_name, _, _, _ in FREE_TEXT_FIELD_SPECS:
+        if region_name in schema_regions:
+            rf = schema_regions[region_name]
+            exported_regions[region_name] = {
+                "kind": "field",
+                "box": list(rf["box"]),
+            }
 
     payload = {
         "revision": Revision.v2018.value,
@@ -537,10 +552,14 @@ def export_precomputed_template_features(
 
 
 def copy_models_and_configs(assets_dir: Path, include_fixtures: bool) -> None:
+    ensure_ppocrv6_models(MODELS_DIR)
     required_models = [
         "parseq_tiny_fao_vocab_int8.onnx",
         "parseq_tiny_ar_int8.onnx",
         "metadata.json",
+        PPOCR_DET_FILENAME,
+        PPOCR_REC_FILENAME,
+        PPOCR_DICT_FILENAME,
     ]
     missing = [name for name in required_models if not (MODELS_DIR / name).exists()]
     if missing:
@@ -584,6 +603,9 @@ def write_manifest(assets_dir: Path) -> None:
         "models/metadata.json",
         "models/parseq_tiny_fao_vocab_int8.onnx",
         "models/parseq_tiny_ar_int8.onnx",
+        f"models/{PPOCR_DET_FILENAME}",
+        f"models/{PPOCR_REC_FILENAME}",
+        f"models/{PPOCR_DICT_FILENAME}",
         "vendor/ort/ort.wasm.min.mjs",
         "vendor/ort/ort-wasm-simd-threaded.mjs",
         "vendor/ort/ort-wasm-simd-threaded.wasm",

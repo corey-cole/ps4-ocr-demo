@@ -24,6 +24,9 @@ const state = {
   alignedBaseCanvas: null,
   rows: [],
   writtenChecksums: null,
+  freeText: null,
+  freeTextEdits: {},
+  selectedFreeTextKey: null,
   timings: null,
   alignment: null,
   priorsUsed: null,
@@ -153,6 +156,22 @@ function drawAlignedPreview() {
       ctx.fillRect(x, y, bw, bh);
       ctx.lineWidth = isSelected ? 4 : 2;
       ctx.strokeStyle = isSelected ? '#0b4c8a' : style.stroke;
+      ctx.strokeRect(x, y, bw, bh);
+    }
+  }
+
+  // Highlight free-text fields (Observer/Vessel/Trip/Page/Comments) subtly, or boldly when selected
+  if (state.freeText) {
+    for (const [key, item] of Object.entries(state.freeText)) {
+      if (!item?.bbox) continue;
+      const [x, y, bw, bh] = item.bbox;
+      const isSelected = key === state.selectedFreeTextKey;
+      const hasVal = Boolean((state.freeTextEdits[key] ?? item.text ?? '').trim());
+      if (!isSelected && !hasVal) continue;
+      ctx.fillStyle = isSelected ? 'rgba(15, 94, 168, 0.18)' : 'rgba(14, 116, 144, 0.08)';
+      ctx.fillRect(x, y, bw, bh);
+      ctx.lineWidth = isSelected ? 4 : 2;
+      ctx.strokeStyle = isSelected ? '#0b4c8a' : 'rgba(14, 116, 144, 0.7)';
       ctx.strokeRect(x, y, bw, bh);
     }
   }
@@ -590,7 +609,114 @@ function renderTable() {
   }
 }
 
+function renderFreeText() {
+  const card = $('freetext-card');
+  const container = $('freetext-fields');
+  if (!state.freeText || Object.keys(state.freeText).length === 0) {
+    card.classList.add('hidden');
+    return;
+  }
+
+  card.classList.remove('hidden');
+  container.innerHTML = '';
+
+  const order = [
+    'observer-name',
+    'vessel-name',
+    'trip-id',
+    'page',
+    'sampling-protocol-comments',
+  ];
+
+  for (const key of order) {
+    const item = state.freeText[key];
+    if (!item) continue;
+
+    const editedVal = state.freeTextEdits[key];
+    const isEdited = editedVal !== undefined && editedVal !== item.text;
+    const displayVal = isEdited ? editedVal : item.text || '';
+    const isBlank = !displayVal.trim();
+
+    const wrap = document.createElement('div');
+    wrap.className = `ft-field${item.multiline ? ' ft-multiline' : ''}${state.selectedFreeTextKey === key ? ' ft-selected' : ''}`;
+
+    const head = document.createElement('div');
+    head.className = 'ft-head';
+
+    const lbl = document.createElement('label');
+    lbl.className = 'ft-label';
+    lbl.htmlFor = `ft-input-${key}`;
+    lbl.textContent = item.label;
+    head.appendChild(lbl);
+
+    const pill = document.createElement('span');
+    pill.className = `conf-pill ${confClass(item.confidence, isBlank, isEdited)}`;
+    if (isEdited) {
+      pill.textContent = 'EDITED';
+    } else if (isBlank) {
+      pill.textContent = 'BLANK';
+    } else {
+      pill.textContent = `${(item.confidence * 100).toFixed(1)}%`;
+    }
+    head.appendChild(pill);
+    wrap.appendChild(head);
+
+    if (item.bbox && state.alignedBaseCanvas) {
+      const cropCanvas = document.createElement('canvas');
+      cropCanvas.className = 'ft-crop-canvas';
+      const [bx, by, bw, bh] = item.bbox;
+      cropCanvas.width = Math.max(1, bw);
+      cropCanvas.height = Math.max(1, bh);
+      const ctx = cropCanvas.getContext('2d');
+      ctx.drawImage(state.alignedBaseCanvas, bx, by, bw, bh, 0, 0, bw, bh);
+      cropCanvas.title = `Click to highlight ${item.label} on the aligned scan`;
+      cropCanvas.addEventListener('click', () => {
+        state.selectedRowIdx = null;
+        state.selectedFreeTextKey = state.selectedFreeTextKey === key ? null : key;
+        renderFreeText();
+        drawAlignedPreview();
+      });
+      wrap.appendChild(cropCanvas);
+    }
+
+    const inputEl = item.multiline
+      ? document.createElement('textarea')
+      : document.createElement('input');
+    inputEl.id = `ft-input-${key}`;
+    if (!item.multiline) inputEl.type = 'text';
+    inputEl.className = `${item.multiline ? 'ft-textarea' : 'ft-input'}${isEdited ? ' is-edited' : ''}`;
+    inputEl.value = displayVal;
+    inputEl.placeholder = item.multiline ? 'No sampling protocol comments detected' : '—';
+    inputEl.addEventListener('focus', () => {
+      if (state.selectedFreeTextKey !== key) {
+        state.selectedRowIdx = null;
+        state.selectedFreeTextKey = key;
+        document.querySelectorAll('.ft-field.ft-selected').forEach((el) => el.classList.remove('ft-selected'));
+        wrap.classList.add('ft-selected');
+        drawAlignedPreview();
+      }
+    });
+    inputEl.addEventListener('input', () => {
+      const v = inputEl.value;
+      if (v === item.text) {
+        delete state.freeTextEdits[key];
+        inputEl.classList.remove('is-edited');
+        pill.className = `conf-pill ${confClass(item.confidence, !v.trim(), false)}`;
+        pill.textContent = v.trim() ? `${(item.confidence * 100).toFixed(1)}%` : 'BLANK';
+      } else {
+        state.freeTextEdits[key] = v;
+        inputEl.classList.add('is-edited');
+        pill.className = 'conf-pill conf-edited';
+        pill.textContent = 'EDITED';
+      }
+    });
+    wrap.appendChild(inputEl);
+    container.appendChild(wrap);
+  }
+}
+
 function selectRow(rowIndex, scrollIntoView = true) {
+  state.selectedFreeTextKey = null;
   state.selectedRowIdx = rowIndex;
   drawAlignedPreview();
   const prev = document.querySelector('#results-tbody tr.row-selected');
@@ -645,6 +771,9 @@ async function runScan(blob, fileName) {
     );
     state.rows = result.rows.map(createRowState);
     state.writtenChecksums = result.writtenChecksums || null;
+    state.freeText = result.freeText || null;
+    state.freeTextEdits = {};
+    state.selectedFreeTextKey = null;
     state.timings = result.timings;
     state.alignment = result.alignment;
     state.priorsUsed = result.priorsUsed;
@@ -652,6 +781,7 @@ async function runScan(blob, fileName) {
 
     $('summary-strip').classList.remove('hidden');
     $('workspace').classList.remove('hidden');
+    renderFreeText();
     refreshRowViews();
   } catch (err) {
     setError(`Processing failed: ${err.message}`);
@@ -821,6 +951,8 @@ function wireEvents() {
       row.edit.lengthValue = null;
       row.edit.confirmed = false;
     }
+    state.freeTextEdits = {};
+    renderFreeText();
     refreshRowViews();
   });
 
